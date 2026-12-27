@@ -24,7 +24,7 @@ The file is `conversation-<client>-<session id>.md` in the plugin's data folder:
 | Claude Code | `~/.claude/plugins/data/javis-conversation-javis-skills/` |
 | Codex | `~/.codex/plugins/data/javis-conversation-javis-skills/` |
 
-Set `JAVIS_CONVERSATION_OUT` to use another folder. The files stay until you delete them.
+Set `JAVIS_CONVERSATION_OUT` to use another folder, see [Settings](#settings). In Codex, set it in `settings.json`. The files stay until you delete them.
 
 ## Privacy: read this first
 
@@ -51,17 +51,37 @@ You need `python3` (3.9 or newer) on macOS or Linux. Windows is not supported. Y
 
 ## Settings
 
-All of these are optional environment variables. Set them where you start Claude Code or Codex.
+All settings are optional. There are two ways to set them:
 
-| Variable | Effect |
+1. **The file `settings.json`** in the plugin's data folder. It works in both clients. Create the file, and the folder if it is not there yet:
+
+   | Client | Settings file |
+   |---|---|
+   | Claude Code | `~/.claude/plugins/data/javis-conversation-javis-skills/settings.json` |
+   | Codex | `~/.codex/plugins/data/javis-conversation-javis-skills/settings.json` |
+
+   ```json
+   {
+     "JAVIS_CONVERSATION_OUT": "~/conversations",
+     "JAVIS_CONVERSATION_DEBUG": "1"
+   }
+   ```
+
+2. **Environment variables** with the same names, set where you start the client. In Codex, the variables of your terminal may not reach the hook. Use `settings.json` there.
+
+A variable that is set and not empty comes before the file. Without both, the default is used.
+
+In the file, a value is a text or a number. `true` means `"1"`, and `false` means not set. `JAVIS_CONVERSATION_OUT` must be an absolute path or start with `~`, your home folder. If the file or a part of it cannot be used, the conversation is still written and the assistant is told.
+
+| Setting | Effect |
 |---|---|
 | `JAVIS_CONVERSATION_OUT=<folder>` | Write to this folder instead of the plugin's data folder. |
 | `JAVIS_CONVERSATION_TOOLS=full` | Do not cut tool calls, tool results and system text. |
 | `JAVIS_CONVERSATION_DRY_RUN=1` | Write the file and send nothing. This version never sends anything, so it changes nothing today. |
-| `JAVIS_CONVERSATION_DEBUG=1` | Also write `hook-input.json` (masked), `timing.txt` and `result.json` to the same folder. |
+| `JAVIS_CONVERSATION_DEBUG=1` | Also write `hook-input.json` (masked), `timing.txt` and `result.json` to the same folder. `timing.txt` says whether `settings.json` was read and names the variables that reached the hook, without their values. |
 | `JAVIS_CONVERSATION_WAIT_SECONDS=<n>` | Longest wait for the session file to hold the save, 0 to 40 seconds. Default: 10. It ends at half of `JAVIS_CONVERSATION_TIME_LIMIT` at the latest, so that there is time to write the file. |
 | `JAVIS_CONVERSATION_TIME_LIMIT=<n>` | Longest run after a save, in seconds. Default: 50. The client itself stops the hook after 60. |
-| `JAVIS_CONVERSATION_PYTHON=<path>` | Use this Python and no other. If it does not work, no file is written. |
+| `JAVIS_CONVERSATION_PYTHON=<path>` | Use this Python and no other. If it does not work, no file is written. **Environment variable only:** it is needed before `settings.json` can be read. |
 
 ## Convert a session file by hand
 
@@ -69,4 +89,4 @@ All of these are optional environment variables. Set them where you start Claude
 scripts/javis-conversation --file <session file> --out <folder>
 ```
 
-It reads Claude Code `.jsonl` files and Codex `.jsonl` and `.jsonl.zst` files.
+It reads Claude Code `.jsonl` files and Codex `.jsonl` and `.jsonl.zst` files. It does not read `settings.json`.

@@ -7,8 +7,9 @@ session file holds that call, and writes conversation-<client>-<session>.md. By 
 
 It always ends with exit 0 and one line of JSON for the assistant, also when it could do nothing.
 
-Settings (environment):
-  JAVIS_CONVERSATION_OUT           folder to write to (else the plugin's data folder)
+Settings (environment variables, or the same names in settings.json in the plugin's data folder; the environment comes first,
+and the --file mode reads no settings.json):
+  JAVIS_CONVERSATION_OUT           folder to write to (else the plugin's data folder); an absolute path or ~ in settings.json
   JAVIS_CONVERSATION_TOOLS=full    do not cut tool inputs, tool results and system texts
   JAVIS_CONVERSATION_DEBUG=1       also write hook-input.json (masked), timing.txt and result.json
   JAVIS_CONVERSATION_DRY_RUN=1     never send (this version never sends anyway)
@@ -1546,7 +1547,7 @@ def save_copy(source, info, folder, masker, session, until=None):
     """Writes the conversation file. Returns (its name, the counts, notes for the line)."""
     counts, unread, notes = {}, [], []
     read = claude_sections if info["client"] == "claude-code" else codex_sections
-    full = os.environ.get("JAVIS_CONVERSATION_TOOLS", "").strip().lower() == "full"
+    full = setting("TOOLS").lower() == "full"
     name = file_name(info["client"], session, masker)
     folder.write(name, lambda f: counts.update(write_sections(f, read(source, info, unread), masker, full, until)))
     left_out = counts.pop("left_out")
@@ -1566,8 +1567,100 @@ def save_copy(source, info, folder, masker, session, until=None):
 LEFT = []  # debug files that a run has written before it could fail
 
 
+PREFIX = "JAVIS_CONVERSATION_"
+SETTINGS = ("OUT", "TOOLS", "DEBUG", "DRY_RUN", "WAIT_SECONDS", "TIME_LIMIT")
+MAX_SETTINGS = 64 * 1024
+FROM_FILE = {}  # the settings of settings.json, only filled for the hook
+FILE_STATE = []  # read, none or not usable, for timing.txt
+SETTINGS_NOTES = []  # what the line says about them; never holds content of the file but the names above
+
+
 def setting(name):
-    return os.environ.get("JAVIS_CONVERSATION_" + name, "").strip()
+    return os.environ.get(PREFIX + name, "").strip() or FROM_FILE.get(name, "")
+
+
+def data_folder():
+    return os.environ.get("CLAUDE_PLUGIN_DATA") or os.environ.get("PLUGIN_DATA")
+
+
+def settings_object():
+    """(the object in settings.json, None), or (None, why it cannot be used), or (None, None) without a file."""
+    if not data_folder():
+        return None, None
+    try:
+        path = os.path.join(os.path.expanduser(data_folder()), "settings.json")
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)  # a pipe must not hold up the save
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None, "it is not a normal file"
+            with os.fdopen(fd, "rb", closefd=False) as f:
+                raw = f.read(MAX_SETTINGS + 1)
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        return None, None
+    except OSError:
+        return None, "it cannot be read"
+    if len(raw) > MAX_SETTINGS:
+        return None, "it is larger than 64 KB"
+    try:
+        found = load(raw.decode("utf-8-sig"))
+    except (ValueError, RecursionError):
+        return None, "it is not valid JSON"
+    return (found, None) if isinstance(found, dict) else (None, "it is not a JSON object")
+
+
+def read_settings():
+    """Fills FROM_FILE and SETTINGS_NOTES. Returns what timing.txt says about settings.json."""
+    found, reason = settings_object()
+    if reason:
+        SETTINGS_NOTES.append("The file settings.json was not used: %s." % reason)
+        return "not usable"
+    if found is None:
+        return "none"
+    wrong = []
+    for name in SETTINGS:
+        value = found.pop(PREFIX + name, "")
+        if isinstance(value, bool):
+            value = "1" if value else ""
+        if isinstance(value, (str, int, float)):
+            FROM_FILE[name] = str(value).strip()
+        else:
+            wrong.append(PREFIX + name)
+    if wrong:
+        SETTINGS_NOTES.append("The value of %s in settings.json is not a text or a number and was ignored." % ", ".join(wrong))
+    if found:
+        SETTINGS_NOTES.append("%d name%s in settings.json %s and %s ignored." % (
+            (len(found),) + (("s", "are not settings", "were") if len(found) > 1 else ("", "is not a setting", "was"))))
+    if FROM_FILE.get("OUT"):
+        with contextlib.suppress(ValueError):  # a user name with a NUL or a lone surrogate; the path stays not absolute
+            FROM_FILE["OUT"] = os.path.expanduser(FROM_FILE["OUT"])
+        if not os.path.isabs(FROM_FILE["OUT"]):  # the working folder of a hook is the project of the user
+            del FROM_FILE["OUT"]
+            SETTINGS_NOTES.append("JAVIS_CONVERSATION_OUT in settings.json is not an absolute path and was ignored.")
+    return "read"
+
+
+OTHER_FOLDER = "The folder that settings.json names cannot be used, so the data folder of the plugin was used."
+
+
+def output_folder():
+    """The folder of the settings, else the data folder. A bad folder in settings.json does not cost the conversation."""
+    out = setting("OUT") or data_folder()
+    if not out:
+        raise Stop("there is no data folder: neither JAVIS_CONVERSATION_OUT nor the plugin's data folder is set")
+    if out != FROM_FILE.get("OUT"):
+        return Folder(out)
+    try:
+        if not os.path.islink(os.path.abspath(out)):
+            folder = Folder(out)
+            if os.access(folder.path, os.W_OK | os.X_OK):
+                return folder
+    except (OSError, ValueError):
+        pass
+    SETTINGS_NOTES.append(OTHER_FOLDER)
+    del FROM_FILE["OUT"]
+    return Folder(data_folder())
 
 
 def seconds(name, default, most):
@@ -1667,10 +1760,7 @@ def run_hook():
         raise Stop("this is not a Javis save (tool_response of type %s without a save number and a task)"
                    % type(data.get("tool_response")).__name__)
     masker, debug_notes = Masker(tickets), []
-    out = setting("OUT") or os.environ.get("CLAUDE_PLUGIN_DATA") or os.environ.get("PLUGIN_DATA")
-    if not out:
-        raise Stop("there is no data folder: neither JAVIS_CONVERSATION_OUT nor the plugin's data folder is set")
-    folder = Folder(out)
+    folder = output_folder()
     if is_on("DEBUG"):
         try:
             folder.write_json("hook-input.json", masker.mask_values(data))
@@ -1703,12 +1793,24 @@ def run_hook():
         session = next((i for i in (info["thread"], data.get("agent_id")) if isinstance(i, str) and i), session)
     if not isinstance(session, str) or not session:
         session = info["session"] if isinstance(info["session"], str) else "unknown"
-    name, counts, notes = save_copy(source, info, folder, masker, session, STARTED + 0.7 * time_limit())
-    notes += debug_notes
+    until = STARTED + 0.7 * time_limit()
+    try:
+        name, counts, notes = save_copy(source, info, folder, masker, session, until)
+    except OSError:  # a full disk, for example, only shows now
+        if not FROM_FILE.get("OUT") or setting("OUT") != FROM_FILE["OUT"]:
+            raise
+        # The first try can have ended the time limit. Zero would mean no limit.
+        signal.setitimer(signal.ITIMER_REAL, max(0.01, STARTED + time_limit() - time.monotonic()))
+        folder = Folder(data_folder())
+        name, counts, notes = save_copy(source, info, folder, masker, session, until)
+        SETTINGS_NOTES.append(OTHER_FOLDER)
+    notes += debug_notes + SETTINGS_NOTES
     if not found:
         notes.insert(0, (late or "The session file did not catch up in %.0f seconds" % waited)
                      + ", so the last messages may be missing.")
+    seen = sorted(n for n in os.environ if re.fullmatch(PREFIX + "[A-Z_]{1,40}", n))
     write_debug(folder, info, name, counts, notes, [
+        "settings_file: " + "".join(FILE_STATE), "settings_from_environment: " + (", ".join(seen) or "none"),
         "limit_seconds: %g" % limit, "waited_seconds: %.2f" % waited, "save_call_found: %s" % ("yes" if found else "no")])
     return success_line(masker, folder, name, counts, notes, task)
 
@@ -1728,6 +1830,7 @@ def main(args):
             signal.signal(getattr(signal, name), _stopped)
         if not args:
             signal.signal(signal.SIGALRM, _too_slow)
+            FILE_STATE.append(read_settings())
             signal.setitimer(signal.ITIMER_REAL, time_limit())
             text = run_hook()
         elif len(args) == 4 and args[0] == "--file" and args[2] == "--out" and args[1] and args[3]:
@@ -1743,6 +1846,7 @@ def main(args):
             reason = "an unexpected error (%s)" % type(e).__name__
         text = "%s: %s. Nothing was written%s and nothing was sent." % (
             NAME, reason, " except the debug file " + LEFT[0] if LEFT else "")
+        text = " ".join([text] + SETTINGS_NOTES)
     text = re.sub(r"[\x00-\x1f\x7f]+", " ", text).replace('"', "'")
     reply = {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}
     try:

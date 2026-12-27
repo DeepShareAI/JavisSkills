@@ -1899,6 +1899,212 @@ def a_save_quoted_by_another_server(folder):
             h.run(folder, h.hook_input(path, shape, tool_name="mcp__other__save_task")).wrote_nothing("not a Javis save")
 
 
+# --- The settings file (R4, R7, R8)
+
+def with_settings(folder, name, settings, extra=None, data_name="CLAUDE_PLUGIN_DATA", records=None):
+    """A run with this settings.json in the data folder. No setting comes from the environment but those in extra."""
+    data = h.folder_of(folder, name)
+    path = h.session(data, records or fx.claude_session())
+    if settings is not None:
+        h.write(data, "settings.json", settings if isinstance(settings, bytes) else json.dumps(settings).encode())
+    env = {"JAVIS_CONVERSATION_OUT": None, "JAVIS_CONVERSATION_DEBUG": None, data_name: data}
+    return h.run(data, h.hook_input(path), dict(env, **(extra or {})))
+
+
+def tools_from_the_settings_file(folder):
+    """TOOLS from settings.json, and the environment before it (R4)."""
+    for name, value, extra, full in (("full", "full", {}, True), ("other", "cut", {}, False), ("empty", "full", {"JAVIS_CONVERSATION_TOOLS": ""}, True),
+                                     ("environment", "full", {"JAVIS_CONVERSATION_TOOLS": "cut"}, False)):
+        run = with_settings(folder, name, {"JAVIS_CONVERSATION_TOOLS": value, "JAVIS_CONVERSATION_DEBUG": "1"}, extra).wrote()
+        equal("[cut: " not in run.text and "FIXTURE-TOOL-RESULT-END" in run.text, full, "whole tool texts in the run " + name)
+        check("settings.json" not in run.line, "a note about good settings: " + run.line)
+
+
+def settings_from_the_file(folder):
+    """The other settings from settings.json, in both data folders, and the environment before it (R7)."""
+    debug = "JAVIS_CONVERSATION_DEBUG"
+    for data_name in ("CLAUDE_PLUGIN_DATA", "PLUGIN_DATA"):
+        run = with_settings(folder, data_name, {debug: "1"}, data_name=data_name).wrote()
+        check("settings_file: read\nsettings_from_environment: none\n" in run.debug("timing.txt"), "timing.txt: " + run.debug("timing.txt"))
+        check("settings.json" not in run.line, "a note about good settings: " + run.line)
+    other = h.folder_of(folder, "other-data")
+    h.write(other, "settings.json", b"{broken")
+    run = with_settings(folder, "both", {debug: "1"}, {"PLUGIN_DATA": other}).wrote()
+    check("settings.json" not in run.line, "PLUGIN_DATA came before CLAUDE_PLUGIN_DATA: " + run.line)
+
+    for name, value, extra, wanted in (("number", 1, {}, True), ("true", True, {}, True), ("false", False, {}, False), ("empty", "", {}, False),
+                                       ("off", "1", {debug: "0"}, False), ("on", False, {debug: "1"}, True), ("blank", "1", {debug: " "}, True)):
+        run = with_settings(folder, "debug-" + name, {debug: value}, extra)
+        check(" written: " in run.line and "settings.json" not in run.line, "the line: " + run.line)
+        equal(os.path.exists(os.path.join(run.folder, "timing.txt")), wanted, "debug files in the run " + name)
+
+    dry = "JAVIS_CONVERSATION_DRY_RUN"
+    for name, extra, wanted in (("file", {}, True), ("environment", {dry: "0"}, False)):
+        equal("(dry run)" in with_settings(folder, "dry-" + name, {dry: "1"}, extra).line, wanted, "dry run by the " + name)
+
+    wait, limit = "JAVIS_CONVERSATION_WAIT_SECONDS", "JAVIS_CONVERSATION_TIME_LIMIT"
+    for name, settings, extra, wanted in (("wait", {wait: 3}, {}, "3"), ("wait-env", {wait: "3"}, {wait: "4.5"}, "4.5"),
+                                          ("limit", {limit: "8"}, {}, "4"), ("limit-env", {limit: 8}, {limit: "6"}, "3")):
+        run = with_settings(folder, name, dict(settings, **{debug: "1"}), extra).wrote()
+        check("limit_seconds: %s\n" % wanted in run.debug("timing.txt"), "%s: %s" % (name, run.debug("timing.txt")))
+
+
+def the_time_limit_of_the_file_counts_from_the_start(folder):
+    """The limit is known before the hook input is read (R7, R8)."""
+    h.write(folder, "settings.json", b'{"JAVIS_CONVERSATION_TIME_LIMIT": 1}')
+    process = h.launch(folder, {"JAVIS_CONVERSATION_OUT": None, "CLAUDE_PLUGIN_DATA": folder})
+    try:
+        process.wait(timeout=20)  # its input stays open and empty
+    except subprocess.TimeoutExpired:
+        process.kill()
+        raise h.Failed("the time limit of the file was not used")
+    finally:
+        out, err = process.communicate()
+    h.Run(folder, process.returncode, out, err).wrote_nothing("took longer", NOTHING)
+
+
+def the_output_folder_of_the_file(folder):
+    """OUT from settings.json: ~ is the home folder, a path that is not absolute is not used (R7)."""
+    out = "JAVIS_CONVERSATION_OUT"
+    name = "conversation-claude-code-%s.md" % fx.SESSION
+    home, chosen = os.path.join(folder, "home"), os.path.join(folder, "chosen")
+    for case, value, extra, wanted in (("absolute", chosen, {}, chosen), ("home", "~/copies", {"HOME": home}, os.path.join(home, "copies")),
+                                       ("environment", os.path.join(folder, "unused"), {out: os.path.join(folder, "first")}, os.path.join(folder, "first"))):
+        run = with_settings(folder, case, {out: value}, extra)
+        check(os.path.join(wanted, name) in run.line and os.path.isfile(os.path.join(wanted, name)), "%s: %s" % (case, run.line))
+        check("settings.json" not in run.line, "a note about a good folder: " + run.line)
+        equal(run.files, [], "files in the data folder")
+    check(not os.path.exists(os.path.join(folder, "unused")), "the folder of the file was used before the environment")
+    for number, value in enumerate(("FIXTURE-FOLDER/x", "./FIXTURE-FOLDER", "../FIXTURE-FOLDER", 5, True)):
+        run = with_settings(folder, "relative-%d" % number, {out: value, "JAVIS_CONVERSATION_DEBUG": "1"}).wrote()
+        check("JAVIS_CONVERSATION_OUT in settings.json is not an absolute path" in run.line and "FIXTURE-FOLDER" not in run.line, "the line: " + run.line)
+    check(not os.path.exists(os.path.join(folder, "FIXTURE-FOLDER")), "a folder beside the working folder")
+    # A user name that cannot be looked up must not cost the conversation (R8), also when the environment names the folder.
+    for number, value in enumerate(("~FIXTURE" + chr(0) + "x/copies", "~FIXTURE" + chr(0xD800) + "/copies", "~FIXTURE-NOBODY/copies")):
+        run = with_settings(folder, "user-%d" % number, {out: value, "JAVIS_CONVERSATION_DEBUG": "1"}).wrote()
+        check("JAVIS_CONVERSATION_OUT in settings.json is not an absolute path" in run.line and "FIXTURE" not in run.line, "the line: " + run.line)
+        first = os.path.join(folder, "user-first-%d" % number)
+        run = with_settings(folder, "user-env-%d" % number, {out: value}, {out: first})
+        check(os.path.join(first, name) in run.line and os.path.isfile(os.path.join(first, name)), "the line: " + run.line)
+    # A folder that cannot be used must not cost the conversation (R8).
+    blocked = h.write(folder, "FIXTURE-FILE", b"x")
+    link = os.path.join(folder, "FIXTURE-LINK")
+    os.symlink(h.folder_of(folder, "target"), link)
+    closed = h.folder_of(folder, "FIXTURE-CLOSED")
+    os.chmod(closed, 0o500)
+    bad = [blocked, os.path.join(blocked, "below"), link, "/FIXTURE" + chr(0), "/FIXTURE" + chr(0xD800)] + [closed] * (os.getuid() != 0)
+    for number, value in enumerate(bad):
+        run = with_settings(folder, "blocked-%d" % number, {out: value, "JAVIS_CONVERSATION_DEBUG": "1"}).wrote()
+        check("folder that settings.json names cannot be used" in run.line and "FIXTURE" not in run.line, "the line: " + run.line)
+
+
+def the_output_folder_of_the_file_fails_late(folder):
+    """A folder that looks good and then does not take the file must not cost the conversation, nor the time limit (R7, R8)."""
+    out, name = "JAVIS_CONVERSATION_OUT", "conversation-claude-code-%s.md" % fx.SESSION
+    chosen = h.folder_of(folder, "FIXTURE-CHOSEN")
+    os.makedirs(os.path.join(chosen, name))  # the last step fails, as the writing does on a full disk
+    run = with_settings(folder, "late", {out: chosen, "JAVIS_CONVERSATION_DEBUG": "1"}).wrote()
+    equal(run.line.count("folder that settings.json names cannot be used"), 1, "notes about the folder in the line: " + run.line)
+    check("FIXTURE" not in run.line, "the line: " + run.line)
+    equal([n for n in os.listdir(chosen) if n.startswith(".")], [], "partial files")
+    # A folder of the environment gets no second try, and an error that is not of the folder gets no note about it.
+    run = with_settings(folder, "late-env", {out: os.path.join(folder, "unused")}, {out: chosen})
+    run.wrote_nothing(NOTHING)
+    check("settings.json" not in run.line, "the line: " + run.line)
+    # The first try has ended the time limit; the second one has it again.
+    code = ("import importlib.util, signal, sys, time\nsys.dont_write_bytecode = True\n"
+            "spec = importlib.util.spec_from_file_location('j', sys.argv[1])\nj = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(j)\ntries = []\ndef save(*_):\n    tries.append(1)\n    if len(tries) == 1:\n"
+            "        signal.alarm(0)\n        raise OSError(28, 'full')\n    time.sleep(20)\n    raise KeyError\n"
+            "j.save_copy = save\nj.main([])\n")
+    data = h.folder_of(folder, "slow")
+    h.write(data, "settings.json", json.dumps({out: h.folder_of(folder, "slow-out"), "JAVIS_CONVERSATION_TIME_LIMIT": 2}).encode())
+    text = json.dumps(h.hook_input(h.session(data, fx.claude_session()))).encode()
+    env = h.environment(data, {out: None, "JAVIS_CONVERSATION_DEBUG": None, "CLAUDE_PLUGIN_DATA": data})
+    line = subprocess.run([sys.executable, "-I", "-c", code, h.SCRIPT], input=text, stdout=subprocess.PIPE, env=env, timeout=60).stdout.decode()
+    check("took longer" in line and "cannot be used" not in line, "the line: " + line)
+
+
+def the_debug_file_names_the_settings(folder):
+    """timing.txt says where the settings came from, and never gives a value (R7)."""
+    seen = {"JAVIS_CONVERSATION_DEBUG": "1", "JAVIS_CONVERSATION_TOOLS": "FIXTURE-VALUE"}
+    for name, settings, wanted in (("read", {}, "read"), ("none", None, "none"), ("broken", b"{", "not usable")):
+        text = with_settings(folder, name, settings, seen).wrote().debug("timing.txt")
+        check("settings_file: %s\nsettings_from_environment: JAVIS_CONVERSATION_DEBUG, JAVIS_CONVERSATION_TOOLS\n" % wanted in text, "timing.txt: " + text)
+        check("FIXTURE-VALUE" not in text, "a value is in timing.txt")
+
+
+def by_hand_without_the_settings_file(folder):
+    """The --file mode does not read settings.json (R7)."""
+    path = h.session(folder, fx.claude_session())
+    h.write(folder, "settings.json", b'{"JAVIS_CONVERSATION_TOOLS": "full", "FIXTURE-NAME": 1}')
+    run = h.run(folder, args=["--file", path, "--out", folder], extra={"CLAUDE_PLUGIN_DATA": folder}).wrote()
+    check("[cut: " in run.text and "settings.json" not in run.line and "settings_" not in run.debug("timing.txt"), "the file was read: " + run.line)
+
+
+def settings_file_that_cannot_be_used(folder):
+    """The conversation is written with the environment and the defaults, and one note says why (R8)."""
+    debug = {"JAVIS_CONVERSATION_DEBUG": "1"}
+    good = b'{"JAVIS_CONVERSATION_TOOLS": "full"}'
+    equal("settings.json" in with_settings(folder, "no-file", None, debug).wrote().line, False, "a note when there is no file")
+    equal("[cut: " in with_settings(folder, "64-kb", good + b" " * (65536 - len(good)), debug).wrote().text, False, "cut texts with a file of 64 KB")
+    for name, content, reason in (("broken", b'{"FIXTURE-CONTENT', "not valid JSON"), ("empty", b"", "not valid JSON"), ("bytes", b"\xff\xfe\x00", "not valid JSON"),
+                                  ("deep", b"[" * 60000, "not valid JSON"), ("list", b'["FIXTURE-CONTENT"]', "not a JSON object"),
+                                  ("text", b'"FIXTURE-CONTENT"', "not a JSON object"), ("large", good + b" " * (65537 - len(good)), "larger than 64 KB")):
+        check_unusable(with_settings(folder, name, content, debug), reason)
+
+    def planted(name, make, reason):
+        data = h.folder_of(folder, name)
+        make(os.path.join(data, "settings.json"))
+        path = h.session(data, fx.claude_session())
+        started = time.monotonic()
+        check_unusable(h.run(data, h.hook_input(path), dict(debug, JAVIS_CONVERSATION_OUT=None, CLAUDE_PLUGIN_DATA=data)), reason)
+        check(time.monotonic() - started < 10, "the settings file held up the run: " + name)
+
+    def closed(path):
+        h.write(os.path.dirname(path), "settings.json", good)
+        os.chmod(path, 0)
+
+    planted("fifo", os.mkfifo, "not a normal file")
+    planted("folder", os.mkdir, "not a normal file")
+    planted("device", lambda path: os.symlink("/dev/zero", path), "not a normal file")
+    if os.getuid() != 0:
+        planted("closed", closed, "cannot be read")
+    # The note is there too when nothing could be written.
+    data = h.folder_of(folder, "gone")
+    h.write(data, "settings.json", b"{")
+    h.run(data, h.hook_input(os.path.join(data, "gone.jsonl")), {"JAVIS_CONVERSATION_OUT": None, "JAVIS_CONVERSATION_DEBUG": None,
+          "CLAUDE_PLUGIN_DATA": data}).wrote_nothing("does not exist", NOTHING, "settings.json was not used")
+
+
+def check_unusable(run, reason):
+    run.wrote()
+    equal(run.line.count("settings.json"), 1, "notes about the file in the line: " + run.line)
+    check("settings.json was not used" in run.line and reason in run.line, "the line does not say %r: %s" % (reason, run.line))
+    check("FIXTURE-CONTENT" not in run.line, "content of the file is in the line: " + run.line)
+    check("[cut: " in run.text, "a setting of the unusable file was used")
+    check("settings_file: not usable\n" in run.debug("timing.txt"), "timing.txt: " + run.debug("timing.txt"))
+
+
+def odd_entries_in_the_settings_file(folder):
+    """An unknown name or a value of another type is ignored with a note, and the rest is used (R8)."""
+    good = {"JAVIS_CONVERSATION_DEBUG": True, "JAVIS_CONVERSATION_TOOLS": "full"}
+    for name, more, words in (("name", {"FIXTURE-NAME": "FIXTURE-CONTENT"}, "1 name in settings.json is not a setting"),
+                              ("names", {"FIXTURE-NAME": 1, "OUT": "/FIXTURE-CONTENT", "JAVIS_CONVERSATION_PYTHON": "/FIXTURE-CONTENT"},
+                               "3 names in settings.json are not settings"),
+                              ("null", {"JAVIS_CONVERSATION_DRY_RUN": None}, "JAVIS_CONVERSATION_DRY_RUN in settings.json"),
+                              ("types", {"JAVIS_CONVERSATION_OUT": ["/FIXTURE-CONTENT"], "JAVIS_CONVERSATION_WAIT_SECONDS": {"FIXTURE-NAME": 1}},
+                               "JAVIS_CONVERSATION_OUT, JAVIS_CONVERSATION_WAIT_SECONDS in settings.json")):
+        run = with_settings(folder, name, dict(more, **good)).wrote()
+        check(words in run.line and "ignored" in run.line and "FIXTURE" not in run.line.split("File: ")[0], "%s: %s" % (name, run.line))
+        check("[cut: " not in run.text and "settings_file: read\n" in run.debug("timing.txt"), "the good settings were not used")
+    for number, value in enumerate(("abc", "nan", -5, 1e999, "9" * 5000)):
+        odd = {"JAVIS_CONVERSATION_WAIT_SECONDS": value, "JAVIS_CONVERSATION_TIME_LIMIT": value}
+        check("limit_seconds: 10\n" in with_settings(folder, "odd-%d" % number, dict(odd, **good)).wrote().debug("timing.txt"), "an odd number: %.9r" % value)
+    long = b'{"JAVIS_CONVERSATION_DEBUG": 1, "JAVIS_CONVERSATION_WAIT_SECONDS": ' + b"9" * 5000 + b"}"
+    check("limit_seconds: 10\n" in with_settings(folder, "long-number", long).wrote().debug("timing.txt"), "a very long number")
+
+
 OF_CASE = {
     "TC_S1_1": (claude_who_said_it, claude_typed_while_working, claude_repeated_after_resume, claude_nested_calls,
                 claude_nested_results, claude_answers_to_a_question, white_space_is_kept, order_of_the_file, torn_line,
@@ -1908,7 +2114,7 @@ OF_CASE = {
                 codex_subagent_has_its_own_file, zstd_readers, really_compressed, zstd_modules_of_python, limits_of_unpacking,
                 damaged_zst, no_zstd_reader, codex_messages_of_two_blocks, codex_typed_words_that_look_injected, codex_paginated_twins),
     "TC_S1_3": (cut_at_the_edge, each_system_text_is_cut_alone, only_the_start_is_masked,
-                a_jwt_longer_than_the_masked_part, when_the_time_runs_short),
+                a_jwt_longer_than_the_masked_part, when_the_time_runs_short, tools_from_the_settings_file),
     "TC_S1_4": (secret_at_the_cut, secret_kinds, secrets_beside_colours, secret_names_and_forms, secrets_in_addresses,
                 more_key_formats, private_keys, words_that_are_no_secret, words_are_not_tickets, tickets_of_earlier_saves,
                 one_line_after_a_lone_key_marker, more_names_and_forms, words_beside_names_stay, formats_with_a_prefix,
@@ -1922,8 +2128,11 @@ OF_CASE = {
                 odd_wait_settings, the_wait_leaves_time_to_write),
     "TC_S1_6": (private_and_replaced, a_later_save_replaces, without_debug, debug_is_never_in_the_way, the_line_is_true,
                 nothing_ends_the_quoted_name, partial_files_of_other_runs, two_ids_two_files, planted_symlinks, which_folder,
-                nothing_hidden_in_the_name, the_check_for_programs),
+                nothing_hidden_in_the_name, the_check_for_programs, settings_from_the_file, the_output_folder_of_the_file,
+                the_output_folder_of_the_file_fails_late,
+                the_debug_file_names_the_settings, by_hand_without_the_settings_file),
     "TC_S1_7": (no_session_path, odd_stdin, odd_arguments, cannot_write, too_slow, the_reason_holds_no_content, no_python, planted_modules,
-                a_line_of_many_small_parts, runs_on_python_3_9),
+                a_line_of_many_small_parts, runs_on_python_3_9, the_time_limit_of_the_file_counts_from_the_start,
+                settings_file_that_cannot_be_used, odd_entries_in_the_settings_file),
     "TC_S1_8": (other_replies, a_save_quoted_by_another_server),
 }
