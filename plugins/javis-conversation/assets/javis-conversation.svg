@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-labelledby="javis-conversation-title">
+  <title id="javis-conversation-title">Javis Conversation</title>
+  <rect width="64" height="64" rx="14" fill="#0F766E"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="3.5">
+    <path d="M16 14H48A4 4 0 0 1 52 18V40A4 4 0 0 1 48 44H30L20 52V44H16A4 4 0 0 1 12 40V18A4 4 0 0 1 16 14Z" stroke="#FFFFFF"/>
+    <path d="M21 24H43" stroke="#99F6E4"/>
+    <path d="M21 34H36" stroke="#99F6E4"/>
+  </g>
+</svg>

@@ -1,0 +1,38 @@
+#!/bin/sh
+# Finds Python 3.9 or newer and starts javis_conversation.py with the same stdin and arguments.
+# Only shell built-ins are used, and every end is exit 0 with one line of JSON, so a save never fails here.
+# JAVIS_CONVERSATION_PYTHON=<path> names the Python to use; then no other one is tried.
+umask 077
+
+say() {
+  printf '%s\n' "{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"Javis conversation copy (javis-conversation): $1. Nothing was written and nothing was sent.\"}}"
+  exit 0
+}
+
+case $0 in
+  */*) here=$(CDPATH='' cd -- "${0%/*}" && pwd -P) ;;
+  *) here=. ;;
+esac
+script=$here/javis_conversation.py
+[ -r "$script" ] || say "the script javis_conversation.py is missing from the plugin"
+
+usable() {
+  [ -x "$1" ] || return 1
+  # On a Mac without the command line tools, /usr/bin/python3 only opens an install dialog.
+  if [ "$1" = /usr/bin/python3 ] && [ -x /usr/bin/xcode-select ]; then
+    /usr/bin/xcode-select -p </dev/null >/dev/null 2>&1 || return 1
+  fi
+  "$1" -I -c 'import sys; sys.exit(sys.version_info < (3, 9))' </dev/null >/dev/null 2>&1
+}
+
+if [ -n "$JAVIS_CONVERSATION_PYTHON" ]; then
+  usable "$JAVIS_CONVERSATION_PYTHON" && exec "$JAVIS_CONVERSATION_PYTHON" -I "$script" "$@"
+  say "JAVIS_CONVERSATION_PYTHON does not name a working Python 3.9 or newer"
+fi
+
+for name in python3 python3.14 python3.13 python3.12 python3.11 python3.10 python3.9 \
+  /opt/homebrew/bin/python3 /usr/local/bin/python3; do
+  python=$(command -v "$name" 2>/dev/null) || continue
+  usable "$python" && exec "$python" -I "$script" "$@"
+done
+say "no Python 3.9 or newer was found, and the copy needs it"

@@ -1,0 +1,18 @@
+{
+  "description": "After a Javis save_task, write a readable copy of this session to a local file.",
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "^mcp__.+__save_task$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/javis-conversation\"",
+            "timeout": 60,
+            "statusMessage": "Writing the conversation to a local file"
+          }
+        ]
+      }
+    ]
+  }
+}
