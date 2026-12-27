@@ -2,10 +2,11 @@
 /**
  * check-manifests.mjs — JavisSkills dual-ecosystem manifest validator.
  *
- * Implements the eight checks of section 6 of
- * docs/superpowers/specs/2026-09-12-codex-dual-ecosystem-design.md, plus a ninth
- * check that the Codex marketplace manifest survives the sparse checkout README.md
- * documents for the Codex install.
+ * Ten checks over every plugin the two marketplaces list. Checks 1-8 cover the
+ * manifests, skills, connectors and assets; check 9 that the Codex marketplace
+ * manifest and every plugin survive the sparse checkout README.md documents for the
+ * Codex install; check 10 the lifecycle hooks. scripts/test-check-manifests.mjs
+ * breaks a copy of the tree one thing at a time to prove the checks catch it.
  *
  * Zero dependencies (node: builtins only). Run from anywhere:
  *
@@ -19,8 +20,8 @@
  * onto that directory instead of leaving a stale one to pass in its place.
  */
 
-import { readFileSync, readdirSync, statSync } from 'node:fs';
-import { dirname, join, resolve, relative, isAbsolute } from 'node:path';
+import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, join, resolve, relative, isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // Repo root is derived from this file's own location, never from process.cwd(),
@@ -28,12 +29,14 @@ import { fileURLToPath } from 'node:url';
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(SCRIPT_DIR, '..');
 
+/** The repo's main plugin: both marketplaces carry its name, and it must never ship hooks. */
 const PLUGIN_NAME = 'javis-skills';
 // Fallback only — used when no marketplace resolves to a local directory.
 const DEFAULT_PLUGIN_DIR = join(ROOT, 'plugins', PLUGIN_NAME);
 
 const CLAUDE_PLUGIN_REL = join('.claude-plugin', 'plugin.json');
 const CODEX_PLUGIN_REL = join('.codex-plugin', 'plugin.json');
+const HOOKS_REL = join('hooks', 'hooks.json');
 
 const MARKETPLACES = {
   claudeMarketplace: join(ROOT, '.claude-plugin', 'marketplace.json'),
@@ -249,6 +252,9 @@ function check(title, fn) {
 /** Plugin directories discovered from the marketplaces (insertion-ordered). */
 const discoveredPluginDirs = new Set();
 
+/** marketplace key → Map(plugins[] index → the plugin directory that entry resolves to). */
+const entryDirs = { claudeMarketplace: new Map(), codexMarketplace: new Map() };
+
 /** Failures found while resolving the marketplaces; reported by check 3. */
 const marketplaceIssues = [];
 
@@ -339,6 +345,10 @@ function resolveMarketplaces() {
         return;
       }
       discoveredPluginDirs.add(dir);
+      if ([...entryDirs[key].values()].includes(dir)) {
+        issue(rel(path), `${at}.source → ${rel(dir)} is already listed by an earlier entry`);
+      }
+      entryDirs[key].set(i, dir);
 
       const manifestPath = join(dir, manifestRel);
       const m = readJson(manifestPath);
@@ -353,6 +363,15 @@ function resolveMarketplaces() {
         );
       }
     });
+  }
+
+  // Both hosts install from this repo, so a plugin listed for one only is a mistake.
+  for (const dir of discoveredPluginDirs) {
+    for (const { key, host } of hosts) {
+      if (![...entryDirs[key].values()].includes(dir)) {
+        issue(rel(MARKETPLACES[key]), `does not list ${rel(dir)} — ${host} users cannot install that plugin`);
+      }
+    }
   }
 }
 
@@ -417,15 +436,47 @@ const unavailable = (fail, ...keys) => {
   return missing;
 };
 
+/** Every name the manifests and marketplace entries give the plugin in `dir`. */
+function pluginNames(dir) {
+  const names = [basename(dir), docs[claudePluginKey(dir)]?.name, docs[codexPluginKey(dir)]?.name];
+  for (const key of ['claudeMarketplace', 'codexMarketplace']) {
+    for (const [i, entryDir] of entryDirs[key]) {
+      if (entryDir === dir) names.push(pluginEntries(docs[key])[i]?.name);
+    }
+  }
+  return names;
+}
+
+// Any one of the names is enough, so that a half-done rename cannot lift a rule.
+const isMainPlugin = (dir) => pluginNames(dir).includes(PLUGIN_NAME);
+
+/**
+ * May this plugin lack skills and MCP servers? Only when it ships hooks instead
+ * (check 10 validates them), and never for the main plugin.
+ */
+const isHookPlugin = (dir) => !isMainPlugin(dir) && statKind(join(dir, HOOKS_REL)) === 'file';
+
 // ---------------------------------------------------------------------------
-// Check 2 — name and version agree across every manifest.
+// Check 2 — per plugin, name and version agree across every manifest.
+//
+// The marketplaces' own top-level names belong to the main plugin's group.
 // ---------------------------------------------------------------------------
 
-check('2. name and version agree across every manifest', (fail) => {
+check('2. name and version of each plugin agree across every manifest', (fail) => {
   if (unavailable(fail, ...allManifestKeys)) return;
 
-  const names = [];
-  const versions = [];
+  const groups = new Map(PLUGIN_DIRS.map((dir) => [dir, { names: [], versions: [] }]));
+  const mainDir = PLUGIN_DIRS.find(isMainPlugin);
+  if (mainDir === undefined) {
+    fail('(across manifests)', `no marketplace lists the plugin ${JSON.stringify(PLUGIN_NAME)}`);
+  }
+  const mainGroup = groups.get(mainDir ?? PLUGIN_DIRS[0]);
+  const groupOf = new Map(
+    PLUGIN_DIRS.flatMap((dir) => [
+      [claudePluginKey(dir), groups.get(dir)],
+      [codexPluginKey(dir), groups.get(dir)],
+    ]),
+  );
 
   const note = (bucket, path, where, value) => bucket.push({ file: rel(path), where, value });
   const isNonEmptyString = (v) => typeof v === 'string' && v.trim() !== '';
@@ -433,6 +484,7 @@ check('2. name and version agree across every manifest', (fail) => {
   for (const key of allManifestKeys) {
     const doc = docs[key];
     const path = manifestPaths.get(key);
+    const { names, versions } = groupOf.get(key) ?? mainGroup;
     if (isNonEmptyString(doc.name)) note(names, path, 'name', doc.name);
     else fail(rel(path), 'missing a top-level string "name"');
 
@@ -461,6 +513,9 @@ check('2. name and version agree across every manifest', (fail) => {
     }
     entries.forEach((entry, i) => {
       const at = `plugins[${i}]`;
+      // An entry that resolved to no directory is matched by name, else held to the main plugin.
+      const dir = entryDirs[key].get(i) ?? PLUGIN_DIRS.find((d) => pluginNames(d).includes(entry?.name));
+      const { names, versions } = groups.get(dir) ?? mainGroup;
       if (isNonEmptyString(entry?.name)) note(names, path, `${at}.name`, entry.name);
       else fail(rel(path), `${at} is missing a string "name"`);
 
@@ -480,10 +535,16 @@ check('2. name and version agree across every manifest', (fail) => {
     }
   };
 
-  disagree(names, 'plugin names');
-  disagree(versions, 'plugin versions');
+  const seen = new Map();
+  for (const [dir, { names, versions }] of groups) {
+    disagree(names, 'plugin names');
+    disagree(versions, 'plugin versions');
+    if (versions.length === 0) fail(rel(dir), 'no manifest declares a version');
 
-  if (versions.length === 0) fail('(across manifests)', 'no manifest declares a version');
+    const name = docs[claudePluginKey(dir)].name;
+    if (seen.has(name)) fail(rel(dir), `has the same plugin name ${JSON.stringify(name)} as ${rel(seen.get(name))}`);
+    seen.set(name, dir);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -502,7 +563,9 @@ check('3. each marketplace source/path resolves to a plugin directory', (fail) =
 check('4. every skills/*/ has a SKILL.md with name + description frontmatter', (fail) => {
   for (const dir of PLUGIN_DIRS) {
     const skillsDir = join(dir, 'skills');
-    if (statKind(skillsDir) !== 'dir') {
+    const skillsKind = statKind(skillsDir);
+    if (skillsKind === 'missing' && isHookPlugin(dir)) continue;
+    if (skillsKind !== 'dir') {
       fail(rel(skillsDir), 'skills directory does not exist');
       continue;
     }
@@ -713,6 +776,8 @@ check('7. every asset path referenced by interface exists on disk', (fail) => {
 
 check('8. mcpServers and skills paths resolve', (fail) => {
   for (const dir of PLUGIN_DIRS) {
+    // A hook plugin may lack either one, but what it does ship must be declared.
+    const mayLack = (name) => isHookPlugin(dir) && statKind(join(dir, name)) === 'missing';
     const targets = [
       { key: codexPluginKey(dir), required: true },
       { key: claudePluginKey(dir), required: false },
@@ -729,7 +794,7 @@ check('8. mcpServers and skills paths resolve', (fail) => {
 
       // skills
       if (doc.skills === undefined) {
-        if (required) fail(rel(path), '"skills" path is missing');
+        if (required && !mayLack('skills')) fail(rel(path), '"skills" path is missing');
       } else if (typeof doc.skills !== 'string') {
         fail(rel(path), '"skills" is not a path string');
       } else {
@@ -743,7 +808,7 @@ check('8. mcpServers and skills paths resolve', (fail) => {
 
       // mcpServers — a path string in Codex, an inline object where hosts allow it.
       if (doc.mcpServers === undefined) {
-        if (required) fail(rel(path), '"mcpServers" path is missing');
+        if (required && !mayLack('.mcp.json')) fail(rel(path), '"mcpServers" path is missing');
       } else if (isPlainObject(doc.mcpServers)) {
         if (Object.keys(doc.mcpServers).length === 0) {
           fail(rel(path), '"mcpServers" is an empty inline object');
@@ -765,6 +830,7 @@ check('8. mcpServers and skills paths resolve', (fail) => {
     }
 
     // Claude resolves the plugin's MCP servers from an implicit ./.mcp.json.
+    if (mayLack('.mcp.json')) continue;
     const implicit = join(dir, '.mcp.json');
     const kind = statKind(implicit);
     if (kind !== 'file') {
@@ -938,6 +1004,228 @@ check('9. README documents a Codex sparse checkout that includes the Codex marke
         rel(README_PATH),
         `Codex install step "${decl.where}" narrows the checkout to [${listed}], which does not include ${probe.what} — that checkout cannot be installed`,
       );
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Check 10 — hooks: valid where shipped, absent from the main plugin.
+//
+// Both hosts load hooks/hooks.json by default. A hook whose script is missing or
+// not executable fails on the user's machine, on every matching tool call.
+// ---------------------------------------------------------------------------
+
+/** Events that both hosts have; hooks/hooks.json is one file for both. */
+const HOOK_EVENTS = new Set([
+  'SessionStart', 'SessionEnd', 'UserPromptSubmit', 'PreToolUse', 'PermissionRequest', 'PostToolUse',
+  'PreCompact', 'PostCompact', 'SubagentStart', 'SubagentStop', 'Stop',
+]);
+/** Events whose matcher is a tool name. Without one, or with one for all, the hook runs after every tool call. */
+const TOOL_EVENTS = new Set(['PreToolUse', 'PermissionRequest', 'PostToolUse']);
+const NO_REAL_TOOL = 'SomeOtherTool_0';
+
+/** Files beside a hook script that its text starts, such as $here/other.py. */
+function siblingScripts(script) {
+  const text = readFileSync(script, 'utf8');
+  if (!text.startsWith('#!')) return [];
+  return [...text.matchAll(/\$(?:\{\w+\}|\w+)\/([\w.-]+\.(?:py|mjs|cjs|js|sh))\b/g)].map((m) => m[1]);
+}
+
+/** Script paths, relative to the plugin root, that a hook command names. */
+function hookCommandTargets(command) {
+  return [...command.matchAll(/(["']?)\$(?:\{CLAUDE_PLUGIN_ROOT\}|CLAUDE_PLUGIN_ROOT\b)([^"']*)\1([^\s;|&<>()"']*)/g)].map(
+    ([, quote, rest, tail]) => (quote ? rest + tail : rest.split(/[\s;|&<>()]/)[0]),
+  );
+}
+
+function checkHookCommand(fail, dir, hooksPath, at, command) {
+  if (typeof command !== 'string' || command.trim() === '') {
+    fail(rel(hooksPath), `${at}.command is not a non-empty string`);
+    return;
+  }
+  const targets = hookCommandTargets(command);
+  if (targets.length === 0) {
+    fail(rel(hooksPath), `${at}.command names no script under \${CLAUDE_PLUGIN_ROOT} — ${JSON.stringify(command)}`);
+  }
+  for (const target of targets) {
+    const script = join(dir, target);
+    const kind = statKind(script);
+    if (kind !== 'file') {
+      fail(rel(hooksPath), `${at}.command → ${rel(script)} is not a file (${kind})`);
+    } else if (!realpathSync(script).startsWith(realpathSync(dir) + sep)) {
+      fail(rel(hooksPath), `${at}.command → ${rel(script)} is outside the plugin directory`);
+    } else if ((statSync(script).mode & 0o100) === 0) {
+      // Only the owner's bit: a clone under a strict umask has no others.
+      fail(rel(script), 'is not executable, so the hook cannot start it (chmod +x)');
+    } else {
+      for (const name of siblingScripts(script)) {
+        const sibling = join(dirname(script), name);
+        const found = statKind(sibling);
+        if (found !== 'file') fail(rel(script), `starts ${rel(sibling)}, which is not a file (${found})`);
+      }
+    }
+  }
+}
+
+function checkHooksFile(fail, dir) {
+  const path = join(dir, HOOKS_REL);
+  const r = readJson(path);
+  if (!r.ok) {
+    fail(rel(path), r.error);
+    return;
+  }
+  const events = r.data?.hooks;
+  if (!isPlainObject(events) || Object.keys(events).length === 0) {
+    fail(rel(path), 'does not declare a non-empty "hooks" object');
+    return;
+  }
+  for (const [event, groups] of Object.entries(events)) {
+    if (!HOOK_EVENTS.has(event)) fail(rel(path), `hooks.${event} is not an event that both hosts have`);
+    if (!Array.isArray(groups) || groups.length === 0) {
+      fail(rel(path), `hooks.${event} is not a non-empty array`);
+      continue;
+    }
+    groups.forEach((group, i) => {
+      const at = `hooks.${event}[${i}]`;
+      if (group?.matcher !== undefined) {
+        try {
+          if (typeof group.matcher !== 'string') throw new Error('not a string');
+          if (group.matcher !== '*') new RegExp(group.matcher);
+        } catch (err) {
+          fail(rel(path), `${at}.matcher is not a valid pattern — ${err.message}`);
+          return;
+        }
+      }
+      const matcher = group?.matcher ?? '';
+      if (TOOL_EVENTS.has(event) && (matcher === '' || matcher === '*' || new RegExp(matcher).test(NO_REAL_TOOL))) {
+        fail(rel(path), `${at}.matcher ${JSON.stringify(group?.matcher)} matches every tool call — name the tools`);
+      }
+      if (!Array.isArray(group?.hooks) || group.hooks.length === 0) {
+        fail(rel(path), `${at}.hooks is not a non-empty array`);
+        return;
+      }
+      group.hooks.forEach((hook, j) => {
+        const where = `${at}.hooks[${j}]`;
+        if (hook?.type !== 'command') {
+          fail(rel(path), `${where}.type is ${JSON.stringify(hook?.type)} — expected "command"`);
+          return;
+        }
+        checkHookCommand(fail, dir, path, where, hook.command);
+        // Claude Code ignores the whole hook when its timeout is not such a number.
+        if (hook.timeout !== undefined && !(typeof hook.timeout === 'number' && hook.timeout > 0)) {
+          fail(rel(path), `${where}.timeout is ${JSON.stringify(hook.timeout)} — expected a number above 0`);
+        }
+        if (hook.statusMessage !== undefined && typeof hook.statusMessage !== 'string') {
+          fail(rel(path), `${where}.statusMessage is ${JSON.stringify(hook.statusMessage)} — expected a string`);
+        }
+      });
+    });
+  }
+}
+
+/** Every Markdown file under `dir`: skills, commands and agents can all declare hooks. */
+function markdownFiles(dir) {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+    const path = join(dir, e.name);
+    if (e.isDirectory()) return e.name === 'node_modules' ? [] : markdownFiles(path);
+    return /\.md$/i.test(e.name) && statKind(path) === 'file' ? [path] : [];
+  });
+}
+
+/**
+ * What a host could load as hooks: hooks, hook.js, … in the plugin folder itself, and a
+ * hooks.json at any depth. A deeper file such as references/hooks.md is only a document.
+ */
+function hookNamedPaths(dir, top = true) {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+    const path = join(dir, e.name);
+    if ((top ? /^hooks?(\.|$)/i : /^hooks?\.json$/i).test(e.name)) return [path];
+    return e.isDirectory() ? hookNamedPaths(path, false) : [];
+  });
+}
+
+/** The Markdown files a host loads as a skill, a command or an agent. Any other one is only a document. */
+function loadedMarkdownFiles(dir) {
+  return markdownFiles(dir).filter((path) => {
+    const parts = relative(dir, path).split(sep);
+    if (parts[0] === 'commands' || parts[0] === 'agents') return true;
+    return parts.at(-1) === 'SKILL.md' && (parts.length === 1 || (parts[0] === 'skills' && parts.length === 3));
+  });
+}
+
+/** Does a YAML flow mapping, { a: b, … }, have a "hooks" key of its own? */
+function flowMappingHasHooks(text) {
+  let depth = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i];
+    if ('{['.includes(c)) depth += 1;
+    else if ('}]'.includes(c)) depth -= 1;
+    if (depth === 1 && '{,'.includes(c) && /^\s*(?:\?\s+)?(["']?)hooks\1\s*[:,}]/.test(text.slice(i + 1))) return true;
+    if ((c === '"' || c === "'") && /[\s{[,:]/.test(text[i - 1])) {
+      const end = text.indexOf(c, i + 1);
+      if (end === -1) return false;
+      i = end;
+    }
+  }
+  return false;
+}
+
+/**
+ * Does the frontmatter have a top-level "hooks" key? Looks at the raw lines, because
+ * parseFrontmatter refuses valid YAML such as a quoted key or a list that is not indented.
+ */
+function frontmatterHasHooks(text) {
+  const [first, ...lines] = text.replace(/^\uFEFF/, '').split(/\r\n?|\n/);
+  const end = lines.findIndex((l) => ['---', '...'].includes(l.trim()));
+  if (first.trim() !== '---' || end === -1) return false;
+  const body = lines.slice(0, end).filter((l) => !/^\s*(#|$)/.test(l));
+  if (body.length === 0) return false;
+  if (body[0].trim().startsWith('{')) return flowMappingHasHooks(body.join('\n'));
+  const indent = body[0].search(/\S/); // the top-level keys can all be indented alike
+  return body.some((l) => l.search(/\S/) === indent && /^(?:(["']?)hooks\1\s*:|\?\s+(["']?)hooks\2\s*$)/.test(l.slice(indent)));
+}
+
+check(`10. hooks/hooks.json is valid and its scripts can run; ${PLUGIN_NAME} has no hooks`, (fail) => {
+  for (const dir of PLUGIN_DIRS) {
+    const main = isMainPlugin(dir);
+
+    // Hooks can also be declared inside a manifest or a marketplace entry. Neither is
+    // needed, and either can replace or double the hooks/hooks.json checked here.
+    const declarers = [claudePluginKey(dir), codexPluginKey(dir)].map((key) => ({
+      path: manifestPaths.get(key),
+      where: '"hooks"',
+      hooks: docs[key]?.hooks,
+    }));
+    for (const key of ['claudeMarketplace', 'codexMarketplace']) {
+      for (const [i, entryDir] of entryDirs[key]) {
+        if (entryDir !== dir) continue;
+        declarers.push({
+          path: manifestPaths.get(key),
+          where: `plugins[${i}].hooks`,
+          hooks: pluginEntries(docs[key])[i]?.hooks,
+        });
+      }
+    }
+    for (const { path, where, hooks } of declarers) {
+      if (hooks === undefined) continue;
+      fail(
+        rel(path),
+        main
+          ? `${where} is declared — ${PLUGIN_NAME} must have no hooks`
+          : `${where} is declared — leave it out, both hosts load hooks/hooks.json by default`,
+      );
+    }
+
+    if (!main) {
+      if (statKind(join(dir, 'hooks')) !== 'missing') checkHooksFile(fail, dir);
+      continue;
+    }
+
+    for (const path of hookNamedPaths(dir)) fail(rel(path), `exists — ${PLUGIN_NAME} must have no hooks`);
+    for (const path of loadedMarkdownFiles(dir)) {
+      if (frontmatterHasHooks(readFileSync(path, 'utf8'))) {
+        fail(rel(path), `frontmatter declares "hooks" — ${PLUGIN_NAME} must have no hooks`);
+      }
     }
   }
 });
