@@ -1,6 +1,6 @@
 {
   "name": "javis-conversation",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "After you save a task to Javis, writes a readable copy of the Claude Code or Codex session to a file on your machine. Nothing is sent.",
   "author": {
     "name": "Samuel Wei",
