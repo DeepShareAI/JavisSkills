@@ -18,7 +18,7 @@
     {
       "name": "javis-conversation",
       "description": "After you save a task to Javis, uploads what is new in this Claude Code or Codex session to that task when Javis offers an upload; otherwise writes a readable copy to a file on your machine. Values that look like secrets are masked as a best effort.",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "source": "./plugins/javis-conversation",
       "author": {
         "name": "Samuel Wei",

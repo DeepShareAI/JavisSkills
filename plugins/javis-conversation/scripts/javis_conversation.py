@@ -62,6 +62,10 @@ class Unrecognised(Stop):
         self.source = source
 
 
+class NotASave(Stop):
+    """The reply is not that of a Javis save. Only the assistant is told: the user is shown no line."""
+
+
 class TooSlow(Stop):
     """The time limit has ended the run."""
 
@@ -2405,7 +2409,7 @@ def run_hook():
         raise Stop("the hook input was not a JSON object")
     task, tickets = find_save(data.get("tool_response"))
     if task is None:
-        raise Stop("this is not a Javis save (tool_response of type %s without a save number and a task)"
+        raise NotASave("this is not a Javis save (tool_response of type %s without a save number and a task)"
                    % type(data.get("tool_response")).__name__)
     masker, debug_notes = Masker(tickets), []
     offer = None if is_on("DRY_RUN") else offered_upload(data["tool_response"])
@@ -2498,6 +2502,7 @@ def reason_of(error):
 
 def main(args):
     os.umask(0o077)
+    shown = True
     try:
         for name in ("SIGTERM", "SIGINT", "SIGHUP"):
             signal.signal(getattr(signal, name), _stopped)
@@ -2511,11 +2516,17 @@ def main(args):
         else:
             raise Stop("unknown arguments; use --file <session file> --out <folder>")
     except BaseException as e:
+        shown = not isinstance(e, NotASave)
         text = "%s: %s. Nothing was written%s and nothing was sent." % (
             NAME, reason_of(e), " except the debug file " + LEFT[0] if LEFT else "")
         text = " ".join([text] + SETTINGS_NOTES)
     text = re.sub(r"[\x00-\x1f\x7f]+", " ", text).replace('"', "'")
+    # additionalContext reaches only the assistant; systemMessage is the line that Claude Code and Codex show the user.
+    # Codex refuses a reply with any other key, so add none. The hook runs after every tool named save_task: when the
+    # reply is not a Javis save, the user is shown nothing, and the assistant alone gets the line.
     reply = {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}
+    if shown:
+        reply["systemMessage"] = text
     try:
         sys.stdout.write(json.dumps(reply) + "\n")
         sys.stdout.flush()

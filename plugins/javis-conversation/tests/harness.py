@@ -17,6 +17,11 @@ LAUNCHER = os.path.join(PLUGIN, "scripts", "javis-conversation")
 SCRIPT = os.path.join(PLUGIN, "scripts", "javis_conversation.py")
 DRIVER = os.path.join(HERE, "upload_driver.py")
 DRY = {"JAVIS_CONVERSATION_DRY_RUN": "1"}
+# TC-S2-4, R22: every key that the output of a PostToolUse hook may have in Codex 0.180.0. Its schema allows no other
+# key, so a reply with one more is refused as a whole and neither the user nor the assistant gets the line.
+CODEX_REPLY_KEYS = {"continue", "decision", "hookSpecificOutput", "reason", "stopReason", "suppressOutput", "systemMessage"}
+CODEX_INNER_KEYS = {"hookEventName", "additionalContext", "updatedMCPToolOutput"}
+NOT_A_SAVE = ": this is not a Javis save ("
 
 
 class Failed(Exception):
@@ -98,16 +103,24 @@ class Run:
 
     @property
     def line(self):
-        """The text for the assistant, after a check of the exact shape that both clients accept."""
+        """The text for the assistant and the user, after a check of the exact shape that both clients accept."""
         equal(self.code, 0, "exit code")
         equal(self.err, b"", "stderr")
         check(self.out.endswith(b"\n") and self.out.count(b"\n") == 1, "stdout is not exactly one line")
         reply = json.loads(self.out)
-        equal(list(reply), ["hookSpecificOutput"], "keys of the reply")
+        # TC-S2-4, R22: additionalContext reaches only the assistant, systemMessage is what the client shows the user.
+        # The user is shown the line of a Javis save, and of a fault. A reply that is not a Javis save (the save_task of
+        # another server, a refused save) is not theirs to read: that line goes to the assistant alone, as before.
+        quiet = NOT_A_SAVE in reply["hookSpecificOutput"]["additionalContext"]
+        equal(list(reply), ["hookSpecificOutput"] if quiet else ["hookSpecificOutput", "systemMessage"], "keys of the reply")
+        check(set(reply) <= CODEX_REPLY_KEYS, "a key of the reply that Codex does not accept")
         inner = reply["hookSpecificOutput"]
         equal(sorted(inner), ["additionalContext", "hookEventName"], "keys of hookSpecificOutput")
+        check(set(inner) <= CODEX_INNER_KEYS, "a key of hookSpecificOutput that Codex does not accept")
         equal(inner["hookEventName"], "PostToolUse", "hookEventName")
         text = inner["additionalContext"]
+        if not quiet:
+            equal(reply["systemMessage"], text, "the line for the user and the line for the assistant")
         check(isinstance(text, str) and text and "\n" not in text and '"' not in text, "bad text in the line")
         check("Traceback" not in text, "a traceback is in the line")
         return text
