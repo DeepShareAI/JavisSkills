@@ -1,7 +1,7 @@
 {
   "name": "javis-conversation",
-  "version": "0.1.1",
-  "description": "After you save a task to Javis, writes a readable copy of the Claude Code or Codex session to a file on your machine. Nothing is sent.",
+  "version": "0.2.0",
+  "description": "After you save a task to Javis, uploads what is new in this Claude Code or Codex session to that task when Javis offers an upload; otherwise writes a readable copy to a file on your machine. Values that look like secrets are masked as a best effort.",
   "author": {
     "name": "Samuel Wei",
     "email": "samuel@deepshare.ai"
