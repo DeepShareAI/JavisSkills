@@ -1,5 +1,5 @@
 {
-  "description": "After a Javis save_task, write a readable copy of this session to a local file.",
+  "description": "After a Javis save_task, upload what is new in this session to the task when Javis offers an upload; otherwise write a readable copy to a local file.",
   "hooks": {
     "PostToolUse": [
       {
@@ -9,7 +9,7 @@
             "type": "command",
             "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/javis-conversation\"",
             "timeout": 60,
-            "statusMessage": "Writing the conversation to a local file"
+            "statusMessage": "Keeping the conversation of this Javis save"
           }
         ]
       }

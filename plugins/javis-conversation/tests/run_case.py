@@ -1,4 +1,4 @@
-"""One test case per call: python3 run_case.py TC_S1_1 (through run.sh).
+"""One test case per call: python3 run_case.py TC_S1_1 or UP_1 (through run.sh).
 
 Leaves the files of the case in $JV_OUT/<case>/ and prints PASS <case> or FAIL <case>: <why> last.
 """
@@ -19,6 +19,8 @@ import urllib.request  # noqa: E402
 import edge_cases  # noqa: E402
 import fixtures as fx  # noqa: E402
 import harness as h  # noqa: E402
+import upload_cases  # noqa: E402
+import upload_listener  # noqa: E402
 from harness import check, equal  # noqa: E402
 
 IN_TURN = ["FIXTURE-USER-1", "FIXTURE-ASSISTANT-1", "FIXTURE-USER-2", "FIXTURE-ASSISTANT-2",
@@ -92,7 +94,7 @@ def tc_4():
     """R5: secrets and the ticket."""
     folder = h.fresh("TC_S1_4")
     path = h.session(folder, fx.secrets_session())
-    run = h.run(folder, h.hook_input(path, json.dumps(fx.reply_with_ticket()))).wrote()
+    run = h.run(folder, h.hook_input(path, json.dumps(fx.reply_with_ticket())), h.DRY).wrote()
     check(run.text.count(fx.MARK) >= 6, "fewer than 6 replacements")
     for name in os.listdir(folder):
         if name == "session.jsonl":
@@ -180,7 +182,7 @@ class Listener:
 
 
 def tc_6():
-    """R7: a local file, nothing sent."""
+    """R7: without a ticket or on a dry run a local file, and nothing sent."""
     folder = h.fresh("TC_S1_6")
     control = Listener(os.path.join(folder, "listener-check.log"))
     try:
@@ -190,9 +192,8 @@ def tc_6():
         pass
     equal(control.lines(), 1, "requests seen by the listener when one is made")
 
-    for name, reply, extra in (("noticket", fx.SAVE_REPLY, {}),
-                               ("dryrun", fx.reply_with_ticket(), {"JAVIS_CONVERSATION_DRY_RUN": "1"}),
-                               ("ticket", fx.reply_with_ticket(), {})):
+    dry = {"JAVIS_CONVERSATION_DRY_RUN": "1"}
+    for name, reply, extra in (("noticket", fx.SAVE_REPLY, {}), ("dryrun", fx.reply_with_ticket(), dry), ("noticket-dryrun", fx.SAVE_REPLY, dry)):
         folder = h.fresh("TC_S1_6", name)
         listener = Listener(os.path.join(folder, "requests.log"))
         env = dict(listener.environment(), **extra)
@@ -200,8 +201,18 @@ def tc_6():
         run = h.run(folder, h.hook_input(path, json.dumps(reply)), env).wrote()
         equal(listener.lines(), 0, "requests in the run " + name)
         check("FIXTURETICKET" not in run.text + run.line, "the ticket was written")
-        equal("dry run" in run.line, name == "dryrun", "the line speaks of a dry run")
+        equal("dry run" in run.line, "dryrun" in name, "the line speaks of a dry run")
         check(re.search(r'conversation[^"]*characters', run.out.decode()), "the words TC-S2-1 looks for")
+        # The one address of the script, and not only a proxy, sees no request either.
+        where = h.folder_of(folder, "with-a-listener")
+        javis = upload_listener.Javis(where, ticket=fx.TICKET)
+        equal(h.upload(where, javis.address, h.hook_input(path, json.dumps(reply)), env).wrote().text, run.text, "the text with the listener")
+        time.sleep(0.2)
+        javis.close()
+        equal(upload_cases.log_lines(where), [], "requests at the address of the script in the run " + name)
+    folder = h.fresh("TC_S1_6", "ticket")  # the same check does see an upload
+    run, javis = upload_cases.save(folder, h.session(folder, fx.claude_session()))
+    upload_cases.uploaded(run, javis, 1)
     with open(h.SCRIPT, encoding="utf-8") as f:
         tree = ast.parse(f.read())
     used = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
@@ -212,8 +223,9 @@ def tc_6():
     default_folder()
 
 
-# None of these can open a connection. The private modules below them (_socket, ...) are not in the list.
-ALLOWED_MODULES = {"contextlib", "hashlib", "json", "os", "re", "secrets", "shutil", "signal", "stat", "subprocess", "sys",
+# Only http and ssl can open a connection, and only_one_connection looks at their use. The private modules below them
+# (_socket, ...) are not in the list.
+ALLOWED_MODULES = {"http", "ssl", "contextlib", "hashlib", "json", "os", "re", "secrets", "shutil", "signal", "stat", "subprocess", "sys",
                    "tempfile", "threading", "time", "unicodedata", "compression", "zstandard"}
 
 
@@ -265,9 +277,52 @@ def only_plain_use_of_modules(tree):
     equal(used & (modules | {"getattr"}), set(), "modules used other than as module.name")
 
 
+def only_one_connection(tree):
+    """One place makes a connection: to the constant address, over TLS with the default checks. Only run_upload leads to it,
+    and that is called in one place, after the look at the dry run and at the ticket (R22)."""
+    def uses(module):
+        return [n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == module]
+
+    def names(name, where=tree):
+        return [n for n in ast.walk(where) if isinstance(n, ast.Name) and n.id == name]
+
+    equal([a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names if a.name.split(".")[0] in ("http", "ssl")],
+          ["http.client", "ssl"], "imports of the modules that can connect")
+    equal(uses("http"), ["client"], "uses of http")
+    equal(set(uses("ssl")), {"create_default_context", "get_default_verify_paths", "SSLCertVerificationError", "SSLEOFError"}, "uses of ssl")
+    clients = [n for n in ast.walk(tree) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Attribute) and n.value.attr == "client"
+               and isinstance(n.value.value, ast.Name) and n.value.value.id == "http"]
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and n.func in clients]
+    equal([n.attr for n in clients], ["HTTPSConnection"], "uses of http.client")
+    equal(len(calls), 1, "places that make a connection")
+    equal([ast.unparse(a) for a in calls[0].args], ["UPLOAD_ADDRESS.split('//')[1]"], "the address of the connection")
+    equal({k.arg: ast.unparse(k.value) for k in calls[0].keywords}, {"timeout": "seconds", "context": "ssl.create_default_context(cafile=own_certificates())"},
+          "the other arguments of the connection")
+    # The checks are the default ones; only the file with the root certificates can be the one of the system.
+    own = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "own_certificates"]
+    equal([ast.unparse(n) for f in own for n in ast.walk(f) if isinstance(n, ast.Return)], ["return SYSTEM_CERTIFICATES", "return None"],
+          "the files with root certificates")
+    equal([ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "SYSTEM_CERTIFICATES"],
+          ["/etc/ssl/cert.pem"], "the root certificates of the system")
+    attributes = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+    equal(attributes & {"set_tunnel", "check_hostname", "verify_mode", "load_verify_locations", "sock", "HTTPConnection"}, set(), "other settings")
+    set_to = [ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "UPLOAD_ADDRESS"]
+    equal(set_to, ["https://javis.is"], "the address")
+    equal([type(n.ctx).__name__ for n in names("UPLOAD_ADDRESS")], ["Store", "Load"], "uses of the address")
+    functions = {n.name: n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
+    for name, user in (("exchange", "Upload"), ("Upload", "run_upload"), ("run_upload", "run_hook")):
+        equal((len(names(name)), len(names(name, functions[user]))), (1, 1), "uses of %s, and of these in %s" % (name, user))
+    lines = [ast.unparse(n).split("\n")[0] for n in ast.walk(functions["run_hook"]) if isinstance(n, (ast.If, ast.Assign))
+             and ("offer" in ast.unparse(n).split("\n")[0])]
+    equal(lines[:5], ["offer = None if is_on('DRY_RUN') else offered_upload(data['tool_response'])", "if offer and (not may_upload()):",
+                      "if offer and (not JAVIS_TOOL.fullmatch(str(data.get('tool_name')))):", "if offer:",
+                      "if isinstance(offer.get('ticket'), str) and TICKET.fullmatch(offer['ticket']):"], "what comes before the upload")
+
+
 def only_known_programs(tree):
-    """No hidden import, and no program but zstd and node with the fixed text that only unpacks."""
+    """No hidden import, one kind of connection, and no program but zstd and node with the fixed text that only unpacks."""
     only_plain_use_of_modules(tree)
+    only_one_connection(tree)
     names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
     attributes = {(n.value.id, n.attr) for n in ast.walk(tree)
                   if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)}
@@ -357,6 +412,8 @@ def tc_8():
 
 
 CASES = {"TC_S1_%d" % n: f for n, f in enumerate((tc_1, tc_2, tc_3, tc_4, tc_5, tc_6, tc_7, tc_8), 1)}
+CASES.update(upload_cases.CASES)
+OF_CASE = dict(edge_cases.OF_CASE, **upload_cases.OF_CASE)
 
 
 def main(args):
@@ -369,7 +426,7 @@ def main(args):
             print(default_folder())
             return 0
         CASES[case]()
-        for test in edge_cases.OF_CASE.get(case, ()):
+        for test in OF_CASE.get(case, ()):
             try:
                 test(h.fresh(case, "edge", test.__name__))
             except h.Failed as e:

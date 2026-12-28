@@ -17,6 +17,7 @@ ASKED = "fixture asked name"  # another name in the call: the line must name the
 SAVE_INPUT = {"name": ASKED, "note": "invented note"}
 SAVE_REPLY = {"save_number": 7, "task": {"name": TASK, "slug": "fixture-demo-task", "status": "open"}}
 TICKET = "FIXTURETICKET4f9a8b7c6d5e4f3a2b1c"
+UPLOAD_TICKET = "UPLOADPROOF-TICKET-" + "x7Kq_2mZ9-wLr4Tn8Vb"
 MARK = "[removed: looked like a secret]"
 
 
@@ -44,10 +45,14 @@ TOOL_INPUT = {"file_path": "/work/demo.txt",
               "content": filled("", "FIXTURE-TOOL-INPUT-END", 20400 - len(_EMPTY))}
 
 
-def reply_with_ticket(ticket=TICKET):
+def reply_with_ticket(ticket=TICKET, have=()):
     reply = dict(SAVE_REPLY)
-    reply["conversation_upload"] = {"ticket": ticket, "expires_at": "2026-01-02T04:00:00Z", "have": []}
+    reply["conversation_upload"] = {"ticket": ticket, "expires_at": "2026-01-02T04:00:00Z", "have": list(have)}
     return reply
+
+
+def has_surrogate(text):
+    return any(0xD800 <= ord(c) <= 0xDFFF for c in text)
 
 
 class Claude:
@@ -60,7 +65,7 @@ class Claude:
     def add(self, record_type, **fields):
         number = len(self.records) + 1
         record = {"type": record_type, "uuid": "u%d" % number, "timestamp": TIME % (number % 60),
-                  "sessionId": self.session, "isSidechain": False}
+                  "sessionId": self.session, "isSidechain": False, "version": "2.1.358"}
         record.update(fields)
         self.records.append(record)
         return record

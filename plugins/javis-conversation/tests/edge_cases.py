@@ -1031,7 +1031,7 @@ def words_are_not_tickets(folder):
     s.user(words)
     s.save()
     data = h.hook_input(h.session(folder, s.records), json.dumps(fx.reply_with_ticket()))
-    run = h.run(folder, data).wrote()
+    run = h.run(folder, data, h.DRY).wrote()
     check(words + "\n" in run.text, "the words were changed")
     check('{"conversation_upload": {"ticket": "%s"}}\n' % fx.MARK in run.text, "the mark itself was replaced")
     equal(run.debug("result.json")["counts"]["masked"], 1, "counts.masked")
@@ -1274,6 +1274,90 @@ def secrets_before_a_bracket(folder):
         equal(mask(text), text, "a call")
 
 
+# %s is an invented key.
+FORMS_FOR_UPLOADS = [
+    # .netrc, one line or several
+    "machine api.example.com login bob password %s", "machine api.example.com\n  login bob\n  password %s\n", "login bob password %s",
+    "machine api.example.com\n  password %s\n  login bob\n", "machine localhost login bob account x password %s", "default login bob password %s",
+    "machine api.example.com account x login bob password %s", "machine api.example.com password %s", "default\npassword %s\nlogin bob\n",
+    "protocol https\nmachine api.example.com\nlogin bob\npassword %s\n", "1\tmachine api.example.com\n2\t  login bob\n3\t  password %s\n",
+    # commands that store or take a secret
+    "aws configure set aws_secret_access_key %s", "npm config set //registry.example.com/:_authToken %s", "git config --global gitlab.token %s",
+    "setx API_TOKEN %s", "gh secret set API_TOKEN --body %s", "mysql -uroot -p%s", "mysql -uroot -p'%s' shop", "mysqldump -h db -p%s shop",
+    '["mysql", "-uroot", "-p%s"]', "sshpass -p %s ssh me@host", "sshpass -p'%s' ssh me@host", '["sshpass", "-p", "%s", "ssh"]',
+    "docker login -u bob -p %s registry.example.com", "redis-cli -h db -a %s ping",
+    # the same over several lines, after options, and after a ; in quotes
+    "mysql -h db -u root \\\n  -p%s shop", "mysql -h db \\\n-p%s shop", "mysql -h db \\\r\n  -p%s shop", "docker login ghcr.io \\\n  -u bob \\\n  -p %s",
+    "redis-cli -h cache \\\n  -a %s ping", "sshpass \\\n -p %s ssh x", "docker --config /x login -u bob -p %s", "docker --config=/x --debug login -p %s",
+    '["docker", "login", "-u", "bob", "-p", "%s"]', "mysql -e 'select 1; select 2' -p%s", 'mysql -e "select 1; select 2" -p%s', '["mysql", "-e", "a; b", "-p%s"]',
+    "bash -c \"mysql -e 'a; b' -p%s\"", "cd /srv; /usr/bin/mysqldump -uroot -p%s shop", "ls\nsudo mariadb-dump -p%s shop", "echo a && mysql -p%s",
+    "docker exec -it db mysql -uroot -p%s", "$MYSQL_BIN -uroot -p%s", "curl https://example.com \\\n-u bob:%s",
+    # schemes of an Authorization header
+    "Authorization: Api-Key %s", "curl -H 'Authorization: X-Api-Key-v1 %s'", '{"Authorization": "Api-Key %s"}',
+    # Go and MySQL
+    "bob:%s@tcp(db.example.com:3306)/shop", 'sql.Open("mysql", "bob:%s@tcp(127.0.0.1:3306)/shop?parseTime=true")', "DSN=bob:%s@unix(/tmp/mysql.sock)/shop",
+    "bob:%s@/shop", "bob:%s@(localhost:3306)/shop", 'sql.Open("mysql", "bob:%s@/shop?parseTime=true")', "bob:%s@()/shop",
+    # a name and its value as two items
+    '["API_TOKEN", "%s"]', "os.getenv('DB_PASSWORD', '%s')", 'setenv("OPENAI_API_KEY", "%s")', '("password", "%s")',
+    # an object below the name
+    '{"token": {"type": "plain", "value": "%s"}}', "secret: {kind: text, value: %s}",
+    # Chinese, Japanese and Korean
+    "密码：%s", "密码: %s，请先登录", "口令＝%s", "パスワード：%s", "비밀번호: %s", "令牌：%s。", "密钥: '%s'", "password：%s", "API key：%s", "password: 密码%s",
+    "password: 是%s，请登录", "token: 令牌%s", '{"密码": "%s"}',
+    # the files of docker and npm
+    '{"auths": {"registry.example.com": {"auth": "%s"}}}', "//registry.example.com/:_auth=%s", "npm config set _auth %s"]
+PAIRS_FOR_UPLOADS = [  # what is masked is a * in the second text
+    ('{"auth": "Ym9iOmh1bnRlcg=="}', '{"auth": "*"}'), ("_auth=Ym9iOmh1bnRlcnh5eg==", "_auth=*"),
+    ("machine db.example.com login bob password hunter", "machine db.example.com login bob password *"),
+    ("machine db.example.com password hunter login bob", "machine db.example.com password * login bob"),
+    ("machine a.example.com login bob password hunter\nmachine b.example.com login bob password hunter2",
+     "machine a.example.com login bob password *\nmachine b.example.com login bob password *"), ("bob:hunter@(db:3306)/shop", "bob:*@(db:3306)/shop"),
+    ("mysql -uroot \\\n -phunter", "mysql -uroot \\\n -p*"), ("mysql -uroot -phunter", "mysql -uroot -p*"), ("bob:hunter@tcp(db)/shop", "bob:*@tcp(db)/shop"), ("密码：Winter2026", "密码：*"),
+    ("password: 密码abc123X9", "password: 密码*"), ("password: ab密c123X9 now", "password: * now"), ("password: X9k密2m7Qz", "password: *"),
+    ("secret: purple-monkey-dishwasher-42", "secret: *"), ("api_tokens: blue-horse-battery-77", "api_tokens: *")]
+WORDS_FOR_UPLOADS = [
+    '"auth": "required"', "auth: oauth2", "auth=none", '"auth": "login.html"', "the login page password field is long",
+    "On the machine the login page password field is broken", "docker run -p 8080:80 nginx", "docker run --name mysql -p3306:3306 mysql:8",
+    "find /etc/mysql -print", "find /var/lib/mysql -print0 | xargs ls", "find / -name '*mysql*' -printf x", "find . -name mysql -print", "ls mysql -perm=x",
+    "rsync -avz mysql/ -progress", "use mysql -protocol=tcp here", "sshpass -e rsync -progress a b", "cp -r ~/mysql -pfolder", "mysql -h db\ntar -pczf a.tgz x",
+    "mysql -h db; tar -pczf a.tgz x", "docker login ghcr.io\ncut -p someword", "docker ps; echo login -p someword", "docker run --name x \\\n  -p 8080:80 login",
+    "the default password after login fails", "a machine password policy", "On machine db.example.com password reset is slow", "import a from 'pkg:src@/components'",
+    "https://example.com:8080/a1b2c3d4@/x", "see a:b@(c) here", "$" + "{user}:$" + "{password}@(db)/shop", "bob@/shop", "account 12 password field",
+    "mkdir -parents x; mysql -h db", "mysql -uroot -p shop", "mysql -uroot -p$DB_PASSWORD shop", "cp -a source2024dir target",
+    "npm config set registry https://registry.example.com/", "git config --global user.name Someone2024", "set token to the new value",
+    "Authorization: Api-Key", "Authorization: see the header docs", "${user}:${password}@tcp(${host})/db", '"%s:%s@tcp(%s)/%s"', "bob@tcp(db)",
+    '["password", "username", "address2"]', '["token", "user_id", "created_at"]', '["secret", "src/config2.ts"]', "密码：必须至少8个字符",
+    "密码: 在login2page里设置", "密码错误，请重试 abc123X9", "password: 使用bcrypt12345加密", "token: {type: text, value: none}",
+    "secret: us-east-1-prod-secret-name", "max_tokens: claude-3-5-sonnet-20241022", "令牌：见 docs/setup2024.md"]
+
+
+def forms_that_an_upload_needs(folder):
+    """R22: forms of secrets that the first version did not know, and the words that only look like them."""
+    script = h.load_script()
+    mask = script.Masker([]).mask
+    for form in FORMS_FOR_UPLOADS:
+        text = form % KEY
+        for depth in range(3):
+            got = mask(text)
+            check(KEY not in got and got.count(fx.MARK) == 1, "depth %d: %r becomes %r" % (depth, text, got))
+            if not depth:
+                equal(got, form % fx.MARK, "the text around the value")
+            text = json.dumps({"out": text}, ensure_ascii=False)
+    for text, wanted in PAIRS_FOR_UPLOADS:
+        equal(mask(text), wanted.replace("*", fx.MARK), "a secret in %r" % text)
+    for text in WORDS_FOR_UPLOADS:
+        equal(mask(text), text, "words")
+    encrypted = ".".join(["ey" + "J" + KEY, "", KEY, KEY + KEY, KEY])
+    for text in (encrypted, encrypted.replace("..", "." + KEY + "."), "dap" + "i" + "0123456789abcdef" * 2, "r8" + "_" + KEY + KEY, "fig" + "d_" + KEY + KEY,
+                 "pplx" + "-" + KEY * 2, "PMA" + "K-" + "0123456789ab" * 2 + "-" + "0123456789abcdef0" * 2, "tske" + "y-auth-" + KEY + "-" + KEY,
+                 "gls" + "a_" + KEY + KEY + "_01234567", "sntr" + "ys_" + KEY + KEY, "dp" + ".pt." + KEY + KEY):
+        for shown in ("a %s b" % text, json.dumps(["a %s b" % text])):
+            got = mask(shown)
+            check(got.count(fx.MARK) == 1 and KEY not in got and "0123456" not in got, "%r becomes %r" % (shown, got))
+    equal(script.Masker([]).mask_values({"auth": KEY, "密码": "Winter2026", "args": ["API_TOKEN", KEY]}),
+          {"auth": fx.MARK, "密码": fx.MARK, "args": ["API_TOKEN", fx.MARK]}, "values by their key")
+
+
 def long_values_are_linear(folder):
     """One very long value, for the tests of a value that see the whole of it."""
     script = h.load_script()
@@ -1307,7 +1391,10 @@ def masking_is_linear(folder):
                   "api key ", "secret access ", "password: '1 a ", "ticket: a-1-", "AQ.", "xai-", "hvs.", "discord.com/api/webhooks/",
                   fx.KEY_BEGIN + "\nVersion: ", fx.KEY_BEGIN + " a: b", "authorization: a a a a ",
                   "password: 以", "password: ，", "password=a以", "password=a,以", "token: （", "JSESSIONID=a，", "Cookie: a=b，", "password: /a/b* ",
-                  "token: `a/b.py:4` ", "secret: a.b:1 "):
+                  "token: `a/b.py:4` ", "secret: a.b:1 ", "auth: ", "auth:YTpi", "mysql -p", "mysql -pab ", "login a password ", "machine a.b login c password ",
+                  "machine a.b ", "machine a.b password c ", "default password ", "account a ", "default login a account b ", "a:b@/c", "a:b@(c)/", "@(",
+                  "mysql -e 'a;b' -pab ", "mysql 'a;", "mysql \\\n-pab ", "mysql; -pab ", "docker -a b ", "docker login; -p ab ", "\n1\t", "machine\n1\t", "config set token ", "set ", '"token","', '"a', "a:b@tcp(", "authorization: a-b ", "eyJaaaaaaaa.aaaaaaaa.aaaaaaaa.aaaaaaaa.",
+                  "密码：", "密码：以a", "password: a以", "password: a以b", "token: {a: 1, ", "token:{value:", "sshpass -p a ", "-p "):
         started = time.process_time()  # not the clock: other programs also run
         mask(piece * (size // len(piece)) + " a@b")
         spent = time.process_time() - started
@@ -1325,7 +1412,7 @@ def ticket_everywhere(folder):
     reply["task"] = dict(reply["task"], name='x "quoted" %s\nline two %s' % (fx.TICKET, "long " * 100))
     data = h.hook_input(h.session(folder, s.records), json.dumps(reply), session_id="../" + fx.TICKET,
                         tool_input={"token": "FIXTUREVALUE01234", "n": 5, "ok": True, "none": None, "list": [fx.BEARER]})
-    run = h.run(folder, data).wrote()
+    run = h.run(folder, data, h.DRY).wrote()
     for name in os.listdir(folder):
         check("FIXTURETICKET" not in name, "the ticket is in a file name")
         if name != "session.jsonl":
@@ -1578,11 +1665,11 @@ def a_later_save_replaces(folder):
 
 
 def without_debug(folder):
-    """The way every user runs it: only the conversation file, and nothing sent."""
+    """Without the debug setting: only the conversation file, and nothing sent on a dry run, with a ticket too."""
     from run_case import Listener
     listener = Listener(os.path.join(folder, "requests.log"))
     out = os.path.join(folder, "out")
-    env = dict(listener.environment(), JAVIS_CONVERSATION_DEBUG=None, JAVIS_CONVERSATION_OUT=out)
+    env = dict(listener.environment(), JAVIS_CONVERSATION_DEBUG=None, JAVIS_CONVERSATION_OUT=out, **h.DRY)
     path = h.session(folder, fx.claude_session(fx.reply_with_ticket()))
     line = h.run(folder, h.hook_input(path, json.dumps(fx.reply_with_ticket())), env).line
     name = "conversation-claude-code-%s.md" % fx.SESSION
@@ -1721,7 +1808,10 @@ def the_check_for_programs(folder):
                  "o = os", "vars(os)['system']('x')", "sys.modules['os'].system('x')", "globals()['os'].system('x')", "os.__dict__['system']('x')",
                  "os.system('x')", "os.posix_spawn('x', [], {})", "subprocess.run(['x'])", "from shutil import os", "x = [subprocess]",
                  "getattr(signal, 'signal').__globals__", "import socket", "import urllib.request", "from compression import *",
-                 "from compression import zstd as z, os", "subprocess.Popen(['x'])"):
+                 "from compression import zstd as z, os", "subprocess.Popen(['x'])",
+                 "http.client.HTTPConnection('x')", "http.client.HTTPSConnection('x')", "import http.server", "from http import client",
+                 "ssl._create_unverified_context()", "import ssl as s", "UPLOAD_ADDRESS = 'https://other.example'", "exchange('/', 'x', b'', 1, [])",
+                 "Upload('x', 'y', 'z')", "run_upload({}, {}, {}, None)", "def f(c):\n    c.set_tunnel('x')"):
         try:
             run_case.only_known_programs(ast.parse(source + "\n" + line + "\n"))
         except h.Failed:
@@ -2120,7 +2210,7 @@ OF_CASE = {
                 one_line_after_a_lone_key_marker, more_names_and_forms, words_beside_names_stay, formats_with_a_prefix,
                 words_between_key_markers, code_and_paths_beside_names, names_of_key_files, paths_with_more_around_them,
                 words_after_a_value_without_spaces, values_that_only_resemble_a_path,
-                secrets_before_a_bracket,
+                secrets_before_a_bracket, forms_that_an_upload_needs,
                 long_values_are_linear, masking_is_linear, ticket_everywhere),
     "TC_S1_5": (reply_shapes, half_written_last_line, call_written_in_two_halves, id_only_in_other_records,
                 save_inside_another_tool, codex_nested_save, codex_nested_save_paginated, codex_custom_call,

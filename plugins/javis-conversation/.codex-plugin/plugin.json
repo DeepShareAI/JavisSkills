@@ -1,7 +1,7 @@
 {
   "name": "javis-conversation",
-  "version": "0.1.1",
-  "description": "After you save a task to Javis, writes a readable copy of the Claude Code or Codex session to a file on your machine. Nothing is sent.",
+  "version": "0.2.0",
+  "description": "After you save a task to Javis, uploads what is new in this Claude Code or Codex session to that task when Javis offers an upload; otherwise writes a readable copy to a file on your machine. Values that look like secrets are masked as a best effort.",
   "author": {
     "name": "Samuel Wei",
     "email": "samuel@deepshare.ai"
@@ -18,8 +18,8 @@
   ],
   "interface": {
     "displayName": "Javis Conversation",
-    "shortDescription": "Keeps a readable copy of a session on your machine",
-    "longDescription": "When you save a task to Javis, a hook writes the session to a Markdown file on your machine: your messages and the replies in full, long tool texts cut. Values that look like secrets are masked as a best effort. Nothing is sent. Review and trust the hook in /hooks before it can run. Needs python3 on macOS or Linux.",
+    "shortDescription": "Keeps the conversation of a session with the Javis task you save",
+    "longDescription": "When you save a task to Javis and Javis offers an upload, a hook uploads what is new in the session to that task: your messages and the replies in full, long tool texts cut. Without an offer, or with JAVIS_CONVERSATION_DRY_RUN=1, it writes a Markdown file on your machine and sends nothing. Values that look like secrets are masked as a best effort. Review and trust the hook in /hooks before it can run. Needs python3 on macOS or Linux.",
     "developerName": "DeepShare AI",
     "category": "Developer Tools",
     "capabilities": [
