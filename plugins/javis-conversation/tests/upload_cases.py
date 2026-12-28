@@ -1014,10 +1014,79 @@ def ids_and_versions(folder):
     check("sha256-" + digest in place.times, "the id of a record without a uuid is the hash of its line")
 
 
+def the_user_sees_the_line(folder):
+    """TC-S2-4, R22: the client shows the user the line of the hook, so the reply gives it as systemMessage too.
+
+    Read from the bytes on stdout, as a client reads them: an upload, a local copy, an error, and the launcher without Python."""
+    def shown(name, run, *words):
+        check(run.code == 0 and run.err == b"" and run.out.endswith(b"\n") and run.out.count(b"\n") == 1, name + ": not one line on stdout")
+        reply = json.loads(run.out.decode("utf-8"))
+        check(isinstance(reply, dict) and set(reply) <= h.CODEX_REPLY_KEYS, "%s: a key that Codex refuses: %r" % (name, sorted(reply)))
+        inner = reply.get("hookSpecificOutput")
+        check(isinstance(inner, dict) and set(inner) <= h.CODEX_INNER_KEYS, "%s: an inner key that Codex refuses: %r" % (name, inner))
+        equal(inner.get("hookEventName"), "PostToolUse", name + ": hookEventName")
+        line = reply.get("systemMessage")
+        check(isinstance(line, str) and line, name + ": no systemMessage, so the user sees nothing")
+        equal(line, inner.get("additionalContext"), name + ": the line for the user and the line for the assistant")
+        check("\n" not in line and "\r" not in line and '"' not in line, name + ": the line for the user is not one clean line: " + line)
+        check(fx.UPLOAD_TICKET not in line, name + ": the ticket is in the line for the user")
+        for word in words:
+            check(word in line, "%s: the line for the user does not say %r: %s" % (name, word, line))
+
+    where = h.folder_of(folder, "uploaded")
+    path = h.session(where, fx.claude_session())
+    run, javis = save(where, path)
+    uploaded(run, javis, 1)
+    shown("uploaded", run, "uploaded to Javis: 1 part", "characters", "secret-like value", "tool or system text")
+    where = h.folder_of(folder, "local")
+    run = dry(where, path)
+    shown("local", run, run.files[0], "othing was sent")
+    where = h.folder_of(folder, "error")
+    shown("error", h.run(where, b"{not JSON").wrote_nothing(), "Nothing was written", "nothing was sent")
+    where = h.folder_of(folder, "no-python")
+    run = h.run(where, h.hook_input(path), {"JAVIS_CONVERSATION_PYTHON": os.path.join(where, "none")})
+    shown("no-python", run.wrote_nothing(), "JAVIS_CONVERSATION_PYTHON", "Nothing was written and nothing was sent")
+
+
+def only_a_javis_save_is_shown(folder):
+    """TC-S2-4, R22: the user is shown a line only after a Javis save, or when the hook itself is at fault.
+
+    The hook runs after every tool named save_task. After the save_task of another server, and after a Javis reply
+    that is no save, the user sees nothing: the reply has no systemMessage, and the assistant alone gets the line."""
+    path = h.session(folder, fx.claude_session())
+    refused = {"content": [{"type": "text", "text": "Error: not signed in"}], "isError": True}
+    silent = (("other-server", {"ok": True, "id": 7}, "mcp__notes__save_task"),
+              ("other-server-text", "Saved.", "mcp__other__save_task"),
+              ("refused", refused, fx.SAVE_TOOL), ("refused-text", "Error: the file is too long", fx.SAVE_TOOL),
+              ("no-reply", None, fx.SAVE_TOOL))
+    for name, response, tool in silent:
+        where = h.folder_of(folder, name)
+        data = h.hook_input(path, "", tool_name=tool)
+        data["tool_response"] = response
+        run = h.run(where, data)
+        check(run.code == 0 and run.err == b"" and run.out.endswith(b"\n") and run.out.count(b"\n") == 1, name + ": not one line on stdout")
+        reply = json.loads(run.out.decode("utf-8"))
+        equal(list(reply), ["hookSpecificOutput"], name + ": keys of the reply, so that the user is shown nothing")
+        equal(sorted(reply["hookSpecificOutput"]), ["additionalContext", "hookEventName"], name + ": keys of hookSpecificOutput")
+        line = reply["hookSpecificOutput"]["additionalContext"]
+        check("this is not a Javis save" in line and "Nothing was written and nothing was sent" in line, name + ": the line for the assistant: " + line)
+        check(b"systemMessage" not in run.out, name + ": the user is shown a line")
+        run.wrote_nothing("not a Javis save")
+    # The other way round: a Javis save is shown also when the server has another name and nothing may be uploaded.
+    where = h.folder_of(folder, "javis-save-by-another-name")
+    run = h.run(where, h.hook_input(path, tool_name="mcp__other__save_task")).wrote()
+    equal(json.loads(run.out.decode("utf-8")).get("systemMessage"), run.line, "the line of a Javis save by another name")
+    # A fault of the hook is shown too: the user has to know why there is no copy.
+    for name, raw, words in (("empty", b"", "the hook input was empty"), ("no-object", b"[]", "not a JSON object")):
+        where = h.folder_of(folder, name)
+        run = h.run(where, raw).wrote_nothing(words)
+        equal(json.loads(run.out.decode("utf-8")).get("systemMessage"), run.line, name + ": the line of a fault")
+
+
 CASES = {"UP_%d" % n: f for n, f in enumerate((up_1, up_2, up_3, up_4, up_5, up_6, up_7, up_8, up_9, up_10), 1)}
 # UP_7 has none: each folder in it is one answer of the server.
 OF_CASE = {
-    "UP_1": (shapes_of_the_reply, tickets_that_cannot_be_used, notes_in_the_line, notes_about_the_file_and_the_settings, ids_and_versions),
+    "UP_1": (shapes_of_the_reply, tickets_that_cannot_be_used, notes_in_the_line, notes_about_the_file_and_the_settings, ids_and_versions, the_user_sees_the_line, only_a_javis_save_is_shown),
     "UP_2": (sizes_at_the_limit, odd_characters, tool_texts_in_full),
     "UP_3": (break_between_two_pieces,),
     "UP_4": (codex_saves, the_last_line_is_torn, records_that_come_again, lines_that_the_client_removes, a_ticket_of_an_earlier_save),

@@ -4,8 +4,11 @@
 # JAVIS_CONVERSATION_PYTHON=<path> names the Python to use; then no other one is tried.
 umask 077
 
+# The same line goes to the assistant (additionalContext) and to the user (systemMessage). No other key: Codex refuses it.
 say() {
-  printf '%s\n' "{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"Javis conversation copy (javis-conversation): $1. Nothing was written and nothing was sent.\"}}"
+  for line in "Javis conversation copy (javis-conversation): $1. Nothing was written and nothing was sent."; do
+    printf '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"%s"},"systemMessage":"%s"}\n' "$line" "$line"
+  done
   exit 0
 }
 
