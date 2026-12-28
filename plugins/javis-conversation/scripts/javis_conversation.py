@@ -1,9 +1,12 @@
-"""Writes a readable copy of a Claude Code or Codex session to a local file. Sends nothing.
+"""Uploads a Claude Code or Codex session to the Javis task that was just saved, or writes a readable copy to a local file.
 
 As a hook (PostToolUse of the Javis save_task) it reads the hook input on stdin, waits until the
-session file holds that call, and writes conversation-<client>-<session>.md. By hand:
+session file holds that call, and makes a readable text of the session with secret-like values masked.
+When the reply of this save offers an upload (conversation_upload with a ticket) and the server has javis in its
+name, what is new since the last upload goes to Javis, to the one address below, and no file is written. Else, and always with
+JAVIS_CONVERSATION_DRY_RUN=1, it writes conversation-<client>-<session>.md and sends nothing. By hand:
 
-    javis-conversation --file <session file> --out <folder>
+    javis-conversation --file <session file> --out <folder>     (sends nothing)
 
 It always ends with exit 0 and one line of JSON for the assistant, also when it could do nothing.
 
@@ -12,12 +15,12 @@ and the --file mode reads no settings.json):
   JAVIS_CONVERSATION_OUT           folder to write to (else the plugin's data folder); an absolute path or ~ in settings.json
   JAVIS_CONVERSATION_TOOLS=full    do not cut tool inputs, tool results and system texts
   JAVIS_CONVERSATION_DEBUG=1       also write hook-input.json (masked), timing.txt and result.json
-  JAVIS_CONVERSATION_DRY_RUN=1     never send (this version never sends anyway)
+  JAVIS_CONVERSATION_DRY_RUN=1     never send: write the whole session to the local file, also when Javis offers an upload
   JAVIS_CONVERSATION_WAIT_SECONDS  longest wait for the session file (10), at most half of the time limit
-  JAVIS_CONVERSATION_TIME_LIMIT    longest run as a hook, in seconds (50)
+  JAVIS_CONVERSATION_TIME_LIMIT    longest run as a hook, in seconds (50), the upload included
 
-Standard library only, Python 3.9 or newer, no network code. The session formats are internal to
-the clients and can change; what is not recognised is left out, or nothing is written.
+Standard library only, Python 3.9 or newer. The session formats are internal to
+the clients and can change; what is not recognised is left out, or nothing is written or uploaded.
 """
 import contextlib
 import hashlib
@@ -51,6 +54,22 @@ class Stop(Exception):
     """Ends the run. The text is the reason for the one line; it never holds words of a file."""
 
 
+class Unrecognised(Stop):
+    """The session file has a format that this script does not know."""
+
+    def __init__(self, source):
+        super().__init__("the session format was not recognised")
+        self.source = source
+
+
+class TooSlow(Stop):
+    """The time limit has ended the run."""
+
+
+class Stopped(Stop):
+    """A signal has ended the run."""
+
+
 # --- Secrets -------------------------------------------------------------------------------------
 # Every pattern must stay linear on millions of characters: bounded repeats, or an unbounded repeat
 # that nothing can fail after. Tool texts are JSON, so a quote can have backslashes before it and a
@@ -60,14 +79,15 @@ class Stop(Exception):
 _COLOUR = r"(?:\x1b|\\{1,8}(?:u001[bB]|x1[bB]|033|e))\[[0-9;]{0,20}[mK]"
 _QUOTE = r"(?:\\{0,8}[\"'\x60]|\\{1,8}u002[27]|&quot;|&#3[49];)"
 _GAP = r"(?:\s|\\{1,8}[nrt]|" + _COLOUR + r"){0,6}"
-_COLON = r"(?::(?!:)|\\{1,8}u003[aA]|%3[aA](?!%3[aA]))"  # not the :: of a test id or a C++ name
-_EQUALS = r"(?:={1,3}|\\{1,8}u003[dD]|%3[dD]|&#61;)"
+_COLON = r"(?::(?!:)|\uff1a|\\{1,8}u(?:003[aA]|[fF][fF]1[aA])|%3[aA](?!%3[aA]))"  # not the :: of a test id or a C++ name
+_EQUALS = r"(?:={1,3}|\uff1d|\\{1,8}u003[dD]|%3[dD]|&#61;)"
 _MARK = re.escape(MARK)
 # For use in [...]: Chinese, Japanese and Korean letters and the full-width signs. There can be no space between a value and the
 # words after it, so a value without quotes ends there.
 _CJK_SIGNS = r"\u3001-\u3004\u3008-\u3020\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65"
-_CJK = _CJK_SIGNS + (r"\u1100-\u11ff\u3005-\u3007\u3021-\u303f\u3040-\u318f\u31a0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\ua960-\ua97f\uac00-\ud7ff"
-                     r"\uf900-\ufaff\uff66-\uffdc\U00020000-\U0003ffff")
+_CJK_LETTERS = (r"\u1100-\u11ff\u3005-\u3007\u3021-\u303f\u3040-\u318f\u31a0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\ua960-\ua97f\uac00-\ud7ff"
+                r"\uf900-\ufaff\uff66-\uffdc\U00020000-\U0003ffff")
+_CJK = _CJK_SIGNS + _CJK_LETTERS
 
 
 def _starts(prefix):
@@ -107,10 +127,21 @@ KNOWN_KEYS = [(words.split(), re.compile(p)) for words, p in (
     ("gsk_", _starts("gsk_") + r"[A-Za-z0-9]{30,}"),
     ("xai-", _starts("xai-") + r"[A-Za-z0-9]{40,}"),
     ("sb_secret_", r"sb_secret_[A-Za-z0-9_-]{20,}"),
+    ("dapi", _starts("dapi") + r"[a-f0-9]{32}"),
+    ("PMAK-", r"PMAK-[a-f0-9]{24}-[a-f0-9]{34}"),
+    ("pplx-", _starts("pplx-") + r"[A-Za-z0-9]{40,}"),
+    ("r8_", _starts("r8_") + r"[A-Za-z0-9]{30,}"),
+    ("figd_", _starts("figd_") + r"[A-Za-z0-9_-]{30,}"),
+    ("glsa_", _starts("glsa_") + r"[A-Za-z0-9]{30,}_[a-f0-9]{8}"),
+    ("sntrys_ sntryu_", r"sntry[su]_[A-Za-z0-9+/=_-]{30,}"),
+    ("tskey-", r"tskey-[a-z]{2,10}-[A-Za-z0-9-]{16,}"),
+    ("dp.", _starts(r"dp\.(?:pt|st|ct|sa)\.") + r"[A-Za-z0-9_.-]{30,}"),
     ("discord", r"discord(?:app)?\.com\\{0,8}/api(?:\\{0,8}/v[0-9]{1,2})?\\{0,8}/webhooks\\{0,8}/[0-9]{5,25}\\{0,8}/[A-Za-z0-9_-]{20,}"),
 )]
 # The part in brackets can be missing, so that a long run of eyJeyJ... is read once and not again and again.
-JWT = re.compile(r"eyJ[A-Za-z0-9_-]{8,}(\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*)?")
+# An encrypted one has five parts, and the second can be empty.
+JWT = re.compile(r"eyJ[A-Za-z0-9_-]{8,}(\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|"
+                 r"\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*)?")
 JWT_CHARACTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-."
 JWT_RUN = re.compile(r"[A-Za-z0-9_.-]*")
 SK_KEY = re.compile(_starts("sk-") + r"([A-Za-z0-9_-]{16,})")
@@ -144,13 +175,41 @@ _IN_TAG = ("(?:" + _QUOTE + r"|\s[^<>]{0,100})?(?:>|&gt;|\\{1,8}u003e)(?:<!\[CDA
 _OPEN = "(?:(?P<quote>" + _QUOTE + ")|[" + _CJK_SIGNS + "]{1,3}(?=[!-~]))?"
 NEXT_ITEM = re.compile(_QUOTE + r"\s{0,40},\s{0,40}(?P<quote>" + _QUOTE + ")")  # in a list of quoted values
 _NEXT = r"(?:" + _QUOTE + r"\s{0,4},\s{0,4}|[\s=]{1,4})"  # from a flag to its value, also in a JSON list
-# (a text that must be there, the pattern)
-PLACES = [(needed, re.compile(p, re.I)) for needed, p in (
+# Names of a secret in Chinese, Japanese and Korean, and the English name that has the same rules.
+CJK_NAMES = {"密码": "password", "密碼": "password", "口令": "password", "パスワード": "password", "暗証番号": "password", "비밀번호": "password",
+             "令牌": "token", "トークン": "token", "토큰": "token", "密钥": "secret", "密鑰": "secret", "金鑰": "secret", "私钥": "secret", "凭证": "secret"}
+# Between two words of a .netrc file: also escaped, and with the line numbers of a tool that shows a file.
+_SPACE = r"(?:(?:\n|\\{1,8}n) {0,8}[0-9]{1,6}(?:\t|\\{1,8}t|" + chr(0x2192) + r")|\s|\\{1,8}[nrt]){1,8}"
+_WORD_START = r"(?:(?<![a-z])|(?<=\\[nrt]))"
+_HOST = "machine" + _SPACE + r"(?:localhost|[a-z0-9-]{1,60}\.[^\s\"'\\]{1,100})" + _SPACE
+_FIELDS = "(?:(?:login|account)" + _SPACE + r"[^\s\"'\\]{1,100}" + _SPACE + "){1,2}"
+_THEN_FIELD = "(?=passw(?:or)?d" + _SPACE + r"[^\s\"'\\]{1,200}" + _SPACE + "(?:login|account)" + _SPACE + ")"
+_NETRC = (_WORD_START + "(?:(?P<netrc>(?:" + _HOST + "|default" + _SPACE + ")" + _FIELDS + "|" + _HOST + _THEN_FIELD + ")|" +
+          _FIELDS + "|" + _HOST + "|default" + _SPACE + _THEN_FIELD + ")(?P<name>passw(?:or)?d)" + _SPACE)
+_OPTION_START = r"(?:(?<![\w-])|(?<=\\[nrt]))"  # also at the start of a line in JSON
+# (texts of which one must be there, the pattern)
+PLACES = [(needed.split("|"), re.compile(p, re.I)) for needed, p in (
     ("", _NAMES + "(?:" + _TYPED_IS + "|" + _IS + _VALUE_IS + "|" + _FIELD_IS + "|" + _IN_TAG + r")(?P<list>\[" + _GAP + ")?" + _OPEN),
     ("--", r"(?P<option>--)(?:[a-z0-9]{1,20}-){0,4}" + _NAMES + _NEXT + _GAP + _OPEN),
-    ("-u", r"(?<![\w-])(?:(?:-u|--user|--proxy-user)" + _NEXT + "|(?P<joined>-u))" + _OPEN + r"[^\s:\"'\\/]{1,100}:"),  # curl -u name:...
+    ("-u", _OPTION_START + "(?:(?:-u|--user|--proxy-user)" + _NEXT + "|(?P<joined>-u))" + _OPEN + r"[^\s:\"'\\/]{1,100}:"),  # curl -u name:...
+    ("|".join(CJK_NAMES), "(?P<name>" + "|".join(CJK_NAMES) + ")" + _IS + _OPEN),
+    # token: {type: ..., value: ...}: a pass of its own, because the first pass must also look at the fields before the value
+    ("value", _NAMES + _IS + r"\{[^{}]{0,200}?(?<![a-z0-9_])(?:" + _QUOTE + ")?value" + _IS + _OPEN),
+    (",", _QUOTE + "[a-z0-9_.-]{0,40}?" + _NAMES + "(?P<pair>" + _QUOTE + r"\s{0,4},\s{0,4})(?P<quote>" + _QUOTE + ")"),  # ("API_TOKEN", "...")
+    ("auth", "(?<![a-z0-9])(?P<name>_?auth)" + _IS + _OPEN),  # .docker/config.json and .npmrc
+    ("login|machine", _NETRC + _OPEN),
+    # aws configure set aws_secret_access_key ..., npm config set _auth ..., setx API_TOKEN ...
+    ("set |setx |config ", r"(?<![a-z])(?:setx?|config)[ \t]{1,4}(?:--?[a-z-]{1,20}[ \t]{1,4}){0,3}[^\s=\"']{0,100}?(?:" + _NAMES +
+     r"|(?P<auth>_auth))[ \t]{1,4}(?:(?:-b|--body|--value)[ \t]{1,4})?" + _OPEN),
+    # mysql -p..., docker login -p ..., sshpass -p ..., redis-cli -a ...
+    ("mysql|mariadb|sshpass|redis-cli|login", _OPTION_START + "(?P<flag>-p|-a)(?P<gap>" + _NEXT + ")?" + _OPEN + r"(?!\s)"),
 )]
-PLACE_WORDS = ("token", "ticket", "secret", "pass", "pwd", "key", "-u", "credential")
+PLACE_WORDS = ("token", "ticket", "secret", "pass", "pwd", "key", "-u", "credential", "auth", "mysql", "mariadb", "redis-cli", "login", "machine", *CJK_NAMES)
+# A value without quotes that has Chinese, Japanese or Korean letters before it, or one or two of them inside it.
+_ASCII = r"[^\s\"'\\,;&<>(){}\[\]|\x60\x1b" + _CJK + "]{1,40}"
+CJK_BEFORE = re.compile("[" + _CJK + "]{1,12}(?=[!-~])")
+CJK_INSIDE = re.compile("(" + _ASCII + ")[" + _CJK_LETTERS + "]{1,2}(" + _ASCII + ")(?![" + _CJK_LETTERS + "])")
+CJK_LETTER = re.compile("[" + _CJK_LETTERS + "]")
 # $NAME, a name in brackets, $(command), %NAME%, <your-token>: they stand for a value and are none.
 _BRACKETS = r"\$\{[^{}\s]{1,100}\}|\$\([^()\s]{1,100}\)|\{\{\s?[^{}]{1,100}\}\}|\{[^{}\s]{1,100}\}"
 _VARIABLE = (_BRACKETS + r"|\$(?:[A-Z_][A-Z0-9_]{0,100}|[a-z_][a-z0-9_]{0,100})(?![A-Za-z0-9])|"
@@ -169,19 +228,21 @@ PLAIN_VALUE = {
     True: re.compile("(?:" + _YOUR + ")?(?:" + _VARIABLE + "|" + _PLAIN + "|" + _INSIDE +
                      r"|(?:&|\\{1,8}u0026)(?!\Z|[\s&\"'\\#" + _CJK + r"]|(?:amp|quot|lt|gt|#[0-9]+);|" + _PAIR + r"=(?!=))|[,;](?!\Z|[\s\"'\\,;)\]}" + _CJK + "]|" + _PAIR + r"\s?[:=]))*", re.I)}
 AUTHORIZATION = re.compile(r"(authorization(?:" + _IS + "|" + _FIELD_IS + "|" + _QUOTE + r"\s{0,4},\s{0,4}(?=" + _QUOTE + r"))(?:\[" +
-                           _GAP + ")?(?:" + _QUOTE + ")?" + _GAP + r"(?:\+|%20)?(?:[a-z]{1,20}(?:\s|\+|%20){1,4}){0,3})"
+                           _GAP + ")?(?:" + _QUOTE + ")?" + _GAP + r"(?:\+|%20)?(?:[a-z]{1,20}(?:-(?:[a-z]{1,20}|v[0-9])){0,3}(?:\s|\+|%20){1,4}){0,3})"
                            r"([A-Za-z0-9._~+/=-]+)", re.I)
 _AUTHORITY = r"(:\\{0,8}/\\{0,8}/)([^\s/:@\"'\\]{0,200})"
 _ADDRESS_AS_USER = r"(:\\{0,8}/\\{0,8}/)([^\s/:@\"'\\]{1,200}@[^\s/:@\"'\\]{1,200})"  # bob@x.com:password@host
 URL_LOGIN = re.compile(_AUTHORITY + r"(?::([^\s/?#\"'\\]{1,200}))?(?=@)")
 URL_EMAIL_LOGIN = re.compile(_ADDRESS_AS_USER + r":([^\s/?#\"'\\]{1,200})(?=@)")
 URL_SLASH = re.compile(_AUTHORITY + r":((?![0-9]{1,5}\\{0,8}/)[^\s\"']{8,200})(?=@)")
+# user:password@tcp(host:3306)/db, as Go programs write it. Without the protocol or the host it can also be something else.
+DSN_HOST = re.compile(r"@(?:(?:tcp|udp|unix)[46]?\(|(?P<short>\([^()\s\"']{0,200}\)\\{0,8}/|\\{0,8}/(?=[a-z_])))", re.I)
 # The values in a Cookie or Set-Cookie header, and the cookies of a session wherever they stand.
 COOKIE = re.compile(r"((?:cookie(?:" + _IS + "|" + _FIELD_IS + "|" + _QUOTE + r"\s{0,4},\s{0,4}(?=" + _QUOTE + r"))|--cookie[\s=]{1,4}|"
                     r"(?P<short>(?<![\w-])-b\s{0,4}))(?:\[" + _GAP + ")?(?:" + _QUOTE + r")?)([^\s=;,\"'\\]{1,100}=[^\r\n\"'\\]{1,8000})", re.I)
 COOKIE_PAIR = re.compile(r"([^\s=;,]{1,100}=)([^\s;," + _CJK + "]+)")
 SESSION_COOKIE = re.compile(r"((?:JSESSIONID|PHPSESSID|ASP\.NET_SessionId|connect\.sid|laravel_session)=)([^\s;,\"'\\&" + _CJK + "]+)", re.I)
-SECRET_NAME = re.compile("(?:" + _NAMES + r"|(?<![A-Za-z])pass|authorization)\Z", re.I)
+SECRET_NAME = re.compile("(?:" + _NAMES + r"|(?<![A-Za-z])pass|authorization|(?<![a-z0-9])_?auth|" + "|".join(CJK_NAMES) + r")\Z", re.I)
 KEY_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----")
 KEY_END = re.compile(r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----")
 # Before a line of a key: line breaks, also escaped, quotes, line numbers, colours, the marks of a diff, a comment or a
@@ -385,12 +446,86 @@ TOKEN_IS = re.compile(r"token[*_]{0,3}(?::|\s{1,4}=)[*_]{0,3}\s{1,4}\x60?\Z", re
 TOKEN_COUNT = re.compile(r"[0-9.]{1,12}[kKmM]?/[0-9.]{1,12}[kKmM]?")  # 90.5k/200000
 
 
+BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+
+def is_basic_login(value):
+    """base64 of user:password, or the start of it."""
+    value = value.rstrip("=").replace("-", "+").replace("_", "/")
+    if len(value) < 6 or not all(c in BASE64 for c in value):
+        return False
+    number = 0
+    for c in value:
+        number = number * 64 + BASE64.index(c)
+    text = (number >> len(value) * 6 % 8).to_bytes(len(value) * 6 // 8, "big")
+    return b":" in text and all(32 <= b < 127 for b in text)
+
+
+def _name_of(match):
+    """The name of the secret in this match, in English; the whole match when no name stands apart in it."""
+    found = match.groupdict()
+    name = (found.get("name") or found.get("auth") or match.group()).lower()
+    return CJK_NAMES.get(name, name)
+
+
+# The programs that take a password after -p or -a. The name mysql counts as a whole word, and in a path only below bin.
+_BETWEEN = r"[\s\"',\\]{1,20}"
+_ARGUMENT = r"[^\s\"',\\-][^\s\"',\\]{0,200}"
+PASSWORD_PROGRAM = re.compile(
+    r"sshpass|redis-cli|"  # each one starts with its letters, and looks back after them: that is much faster
+    r"(?:docker(?<![\w-]docker)|podman(?<![\w-]podman)|helm registry(?<![\w-]helm registry))(?:\.exe)?(?:" + _BETWEEN + r"-{1,2}" + _ARGUMENT + "(?:" + _BETWEEN + _ARGUMENT + ")?){0,6}" +
+    _BETWEEN + r"login(?![\w-])|"
+    r"(?:mysql(?:(?<![\w/.~-]mysql)|(?<=bin[/\\]mysql)|(?<=\./mysql))|mariadb(?:(?<![\w/.~-]mariadb)|(?<=bin[/\\]mariadb)|(?<=\./mariadb)))"
+    r"(?:[a-z]{2,10}|[_-][a-z_-]{2,25})?(?:[_-]?[0-9.]{1,6})?(?:\.exe)?(?=[\s\"',}\\]|\Z)")
+# A backslash and a line break, as they are or in JSON (three backslashes, twice as many for each level more): the command goes on.
+GOES_ON = re.compile(r"(?<!\\)(?:\\\r?\n|(?:\\{3}|\\{6}|\\{12})(?:r\\{1,4})?n)")
+ESCAPED_BREAK, ESCAPED_SPACE = re.compile(r"\\{1,8}n"), re.compile(r"\\{1,8}[rt]")
+QUOTED_TEXT = re.compile(r"(\\{0,8}[\"'])[\s\S]*?\1")
+COMMAND_END = re.compile(r"[\n;|&]")
+# What follows -p in options of other programs: -print, -progress, -protocol=tcp.
+OPTION_REST = re.compile(r"(?:rint[0f]?|rogress|rotocol|ort|erm|ath|rune|arents|arallel|attern|lugin|refix|reserve|rofile|roject)s?(?:=.*)?[.:!?]*")
+
+
+def _takes_password(match):
+    """Is this -p or -a the option for a password? For most programs it is not."""
+    if match.group("flag") == "-P":  # a port
+        return False
+    before = match.string[max(0, match.start() - 300):match.start()].lower()
+    if "\\" in before:
+        before = ESCAPED_SPACE.sub(" ", ESCAPED_BREAK.sub("\n", GOES_ON.sub(" ", before)))
+        if "u00" in before:
+            before = ESCAPED_LETTER.sub(lambda m: chr(int(m.group(1), 16)), before)
+    kinds = ("redis",) if match.group("flag").lower() == "-a" else ("sshpass", "docker", "podman", "helm")
+    if kinds[0] != "redis" and not match.group("gap"):
+        kinds += ("mysql", "mariadb")
+    if any(m.group().startswith(kinds) for m in PASSWORD_PROGRAM.finditer(COMMAND_END.split(before)[-1])):
+        return True
+    if "'" not in before and '"' not in before:
+        return False
+    programs = [m.end() for m in PASSWORD_PROGRAM.finditer(before) if m.group().startswith(kinds)]
+    for end in reversed(programs[-5:]):  # is it still the same command? A ; in quotes does not end it
+        between = re.sub(r"\A\\{0,8}[\"']", "", before[end:])  # the name itself can stand in quotes
+        if not COMMAND_END.search(QUOTED_TEXT.sub("", between)):
+            return True
+    return False
+
+
 def fits_place(match, value):
     """Is the value a secret, after the name in this match of PLACES or SECRET_NAME?"""
-    if value.startswith("$(("):  # a sum in a shell script
+    if len(value) < 4 or value.startswith("$(("):  # too short for each rule below, or a sum in a shell script
         return False
     found = match.groupdict()
-    name = (found.get("name") or match.group()).lower()
+    if found.get("flag") or found.get("netrc"):  # nothing but a password stands there, or the port of docker run -p
+        if found.get("flag") and not found.get("gap") and OPTION_REST.fullmatch(value):
+            return False
+        value = _bare(value)
+        return len(value) >= 4 and not (found.get("flag") and re.fullmatch("[0-9.:]+", value))
+    name = _name_of(match)
+    if name in ("auth", "_auth"):
+        return is_basic_login(value) or looks_random(value) and not is_file_path(value, True)
+    if found.get("pair"):  # the next item of a list can also be another name: "password", "address2"
+        return (looks_password(value) and not re.fullmatch("[a-z_-]+[0-9]{0,2}", value) if name.startswith(("pass", "pwd"))
+                else looks_random(value)) and not is_file_path(value, True)
     # token=... and "token": "..." are secrets, whatever they look like. After pass and pwd an id can be a password.
     if name == "token":
         place = "/" in value and TOKEN_IS.search(match.group())
@@ -404,7 +539,7 @@ def fits_place(match, value):
         path = ("/" in value or ids and ("." in value or "id_" in value or value[-1:].isdigit() and ":" in value)) and is_file_path(_bare(value), ids)
     if path:
         return False
-    if name == "tokens" and (TOKEN_COUNT.fullmatch(value) or is_readable_name(value)):  # max_tokens=...
+    if name == "tokens" and (TOKEN_COUNT.fullmatch(value) or is_readable_name(value) and match.string[:match.start()][-4:].lower() == "max_"):
         return False
     if found.get("key") or found.get("wide") and not name.startswith(("passw", "passp", "pwd")):
         return looks_random(value)
@@ -414,8 +549,9 @@ def fits_place(match, value):
         return looks_password(value)
     if re.search(r"\s", value.strip()) and is_sentence(value):
         return False
-    # After ticket and secret people also write the number of an issue or the name of a resource.
-    return looks_secret(value) and not (name.startswith(("ticket", "secret", "credential")) and is_readable_name(value))
+    # After ticket people also write the number of an issue, and after secret the name of a resource, which says what it is.
+    named = name.startswith("ticket") or name.startswith(("secret", "credential")) and re.search("(?<![a-z])(?:secret|credential|token|key)s?(?![a-z])", value, re.I)
+    return looks_secret(value) and not (named and is_readable_name(value))
 
 
 def _sk(match):
@@ -462,6 +598,21 @@ def _url_slash(match):
     if web or re.search(r"\\[^/\\]", password) or not looks_secret(password, 8):
         return match.group()
     return start + user + ":" + MARK
+
+
+def _dsn(text):
+    """Masks the password in user:password@tcp(host). What shows it stands behind it, so the search goes back from there."""
+    out, done = [], 0
+    for match in DSN_HOST.finditer(text):
+        before = text[max(done, match.start() - 300):match.start()]
+        user, sign, password = re.split(r"[\s\"'\x60]|\\{1,8}[nrt\"]", before)[-1].partition(":")
+        if match.group("short") and (not user or "/" in user or password.startswith(("/", "\\")) or
+                                     match.group("short")[0] != "(" and not looks_password(password)):
+            continue
+        if sign and len(_bare(password)) >= 4 and "%s" not in password:
+            out += [text[done:match.start() - len(password)], MARK]
+            done = match.start()
+    return "".join(out) + text[done:]
 
 
 _ENDS = {}
@@ -533,18 +684,38 @@ def _is_call(text, at, loose):
     return len(goes_on) < 200 and not any(looks_secret(part, 6) or looks_password(part) for part in parts)
 
 
+def _beside_cjk(text, at, loose, match):
+    """(start, end) of a secret without quotes that has Chinese, Japanese or Korean letters before it or inside it, or None.
+
+    There are no spaces between the words, so it can also be a sentence with a name in it, such as config2: that stays."""
+    inside = CJK_INSIDE.match(text, at)
+    if inside and fits_place(match, "".join(inside.groups())) and not all(is_path_or_word(p, "[-._/]") for p in inside.groups()):
+        return at, inside.end()
+    before = CJK_BEFORE.match(text, at)
+    if not before:
+        return None
+    end = PLAIN_VALUE[loose].match(text, before.end(), before.end() + 200).end()
+    value = text[before.end():end]
+    if len(value) < 8 or not fits_place(match, value) or CJK_LETTER.match(text, end) and is_path_or_word(value, "[-._/]"):
+        return None
+    return before.end(), end
+
+
 def _mask_places(text, pattern):
     """Masks the value after each place that pattern finds."""
-    out, done, at, plain_end = [], 0, 0, {True: 0, False: 0}
+    out, done, at, plain_end, beside_cjk = [], 0, 0, {True: 0, False: 0}, not text.isascii()
     while True:
         match = pattern.search(text, at)
         if not match:
             return "".join(out) + text[done:]
         at = match.end()
         found = match.groupdict()
-        name, quote = (found.get("name") or found.get("key") or "pwd").lower(), found["quote"]
+        name = _name_of(match) if found.get("name") or found.get("auth") else (found.get("key") or "pwd").lower()
+        quote = found["quote"]
         loose = name.startswith(("pass", "pwd"))
         if found.get("joined") and "curl" not in text[max(0, match.start() - 300):match.start()].lower():
+            continue
+        if found.get("flag") and not _takes_password(match):
             continue
         if not quote and _is_call(text, at, loose):
             continue
@@ -573,6 +744,11 @@ def _mask_places(text, pattern):
                     break
                 at = following.end()  # the other values of the same list
                 ends = [_quoted_end(text, at, following.group("quote"))]
+            elif not quote and not ends and beside_cjk:
+                place = _beside_cjk(text, at, loose, match)
+                if place:
+                    out += [text[done:place[0]], MARK]
+                    done = at = place[1]
 
 
 def _key_part(match):
@@ -675,7 +851,7 @@ class Masker:
         if "earer" in text or "EARER" in text:
             text = BEARER.sub(_bearer, text)
         if "@" in text:
-            text = URL_SLASH.sub(_url_slash, URL_LOGIN.sub(_url_login, URL_EMAIL_LOGIN.sub(_url_login, text)))
+            text = _dsn(URL_SLASH.sub(_url_slash, URL_LOGIN.sub(_url_login, URL_EMAIL_LOGIN.sub(_url_login, text))))
         small = text.lower()
         if "sess" in small or "connect.sid" in small:
             text = SESSION_COOKIE.sub(lambda m: m.group(1) + MARK if looks_random(m.group(2)) else m.group(), text)
@@ -683,7 +859,7 @@ class Masker:
             text = COOKIE.sub(_cookie, text)
         if any(word in small for word in PLACE_WORDS):
             for needed, pattern in PLACES:
-                if needed in small:
+                if any(word in small for word in needed):
                     text = _mask_places(text, pattern)
         return AUTHORIZATION.sub(_value, text) if "authorization" in small else text
 
@@ -794,17 +970,28 @@ def _walk(value, inner=False, depth=0):
             yield from _walk(item, isinstance(item, str), depth + 1)
 
 
+def _is_save(item):
+    number, task = item.get("save_number"), item.get("task")
+    return (isinstance(number, int) and not isinstance(number, bool) and isinstance(task, dict)
+            and isinstance(task.get("name"), str) and isinstance(task.get("slug"), str))
+
+
 def find_save(response):
     """(the task of a Javis save reply or None, the upload tickets in the reply)."""
     task, tickets = None, []
     for item in _walk(response):
-        number, found, upload = item.get("save_number"), item.get("task"), item.get("conversation_upload")
-        if (task is None and isinstance(number, int) and not isinstance(number, bool) and isinstance(found, dict)
-                and isinstance(found.get("name"), str) and isinstance(found.get("slug"), str)):
-            task = found
+        upload = item.get("conversation_upload")
+        if task is None and _is_save(item):
+            task = item["task"]
         if isinstance(upload, dict) and isinstance(upload.get("ticket"), str):
             tickets.append(upload["ticket"])
     return task, tickets
+
+
+def offered_upload(response):
+    """The conversation_upload of the save reply itself, or None."""
+    offers = [item["conversation_upload"] for item in _walk(response) if _is_save(item) and item.get("conversation_upload")]
+    return offers[0] if offers and isinstance(offers[0], dict) else None
 
 
 # --- The session file ----------------------------------------------------------------------------
@@ -974,8 +1161,10 @@ def lines_of(f):
         yield b"", length
 
 
-def records(source, unread=None):
-    """(record, line) for each JSON object. A half-written last line is normal; other bad lines are counted."""
+def records(source, unread=None, place=None):
+    """(record, line) for each JSON object. A half-written last line is normal; other bad lines are counted.
+
+    place, when given, is told about each record before the caller gets it."""
     with source.open() as f:
         for raw, _ in lines_of(f):
             if raw.isspace():
@@ -986,6 +1175,8 @@ def records(source, unread=None):
                 continue
             value = parse(raw)
             if isinstance(value, dict):
+                if place:
+                    place.read(value, raw)
                 yield value, raw
             elif value is None and raw.endswith(b"\n") and unread is not None and raw.strip() != b"null":
                 unread.append(1)
@@ -1017,6 +1208,60 @@ def recognise(source):
         elif kind == "event_msg" and not events:
             events = any(True for _ in event_words(payload))
     return info if events else None
+
+
+PLAIN_ID = re.compile(r"[0-9A-Za-z-]{1,36}")  # a UUID; shorter than a ticket, so that no ticket can pass for one
+FILE_START = "start#0"  # no record has this id
+
+
+class Place:
+    """Where a reader stands in the session file, and which records are new since the last upload.
+
+    The id of a record is its uuid (Claude Code), or a hash of its line where it has none (Codex, and internal records).
+    A record that comes again, as after a resume, and an internal record that is written many times, get #2, #3 and so on.
+    So an id names one place in the file: the latest copy that the upload had seen. Without the number, the records
+    between two copies would be lost or sent twice, because nobody could tell which copy was the last one uploaded.
+
+    The clients add lines to a session file, but nobody promises that they never remove one. When the record of the last
+    upload is gone, no later save can go on. So only a record with a uuid or with text is named as the end of an upload,
+    and never an internal line: what is after the last such record gives no text, so nothing is lost.
+    """
+
+    def __init__(self, after=None):
+        """after: the id of the last record that was uploaded; None to take all."""
+        self.after = None if after == FILE_START else after
+        self.new = self.after is None  # is the current record new?
+        self.id = None  # of the current record
+        self.last = self.before = None  # the last record that can be named as an end, and the same before the current record
+        self.times, self.version = {}, ""
+
+    def read(self, record, raw):
+        self.new = self.new or self.id == self.after
+        uuid = record.get("uuid")
+        has_uuid = isinstance(uuid, str) and PLAIN_ID.fullmatch(uuid)
+        name = uuid if has_uuid else "sha256-" + hashlib.sha256(raw.strip()).hexdigest()
+        self.times[name] = self.times.get(name, 0) + 1
+        self.id, self.before = name if self.times[name] == 1 else "%s#%d" % (name, self.times[name]), self.last
+        if has_uuid:
+            self.last = self.id
+        version = part(record, "payload").get("cli_version") if record.get("type") == "session_meta" else record.get("version")
+        if isinstance(version, str) and version:
+            self.version = version
+
+    def gave_text(self):
+        self.last = self.id
+
+    def found(self):
+        """After the last record: was the record after in the file?"""
+        return self.new or self.id == self.after
+
+    def last_copy(self):
+        """After the last record, when the copy #3 of a record was not found: the last copy that is there, or None.
+
+        An earlier copy was removed, or this one. The words of a copy were uploaded in both cases."""
+        name, sign, _ = (self.after or "").partition("#")
+        copies = self.times.get(name, 0) if sign else 0
+        return None if not copies else name if copies == 1 else "%s#%d" % (name, copies)
 
 
 def is_call(record, call_id):
@@ -1289,9 +1534,9 @@ def claude_attachment(record):
     return joined([(SYSTEM, t) for t in texts if isinstance(t, str)], None)
 
 
-def claude_sections(source, info, unread):
+def claude_sections(source, info, unread, place=None):
     seen, asked = set(), set()
-    for record, raw in records(source, unread):
+    for record, raw in records(source, unread, place):
         kind = record.get("type")
         if kind not in ("user", "assistant", "attachment", "system") or record.get("isSidechain") or \
                 record.get("scriptErrorCopy"):
@@ -1431,9 +1676,9 @@ def codex_item(payload, when, calls, asked):
         yield from joined([(SYSTEM, t) for t in texts_of(payload.get("content"))], None)
 
 
-def codex_sections(source, info, unread):
+def codex_sections(source, info, unread, place=None):
     seen, calls, asked = set(), set(), set()
-    for record, raw in records(source, unread):
+    for record, raw in records(source, unread, place):
         kind, payload, when = record.get("type"), part(record, "payload"), record.get("timestamp")
         if kind not in ("response_item", "event_msg", "compacted"):
             continue
@@ -1485,16 +1730,20 @@ class Folder:
         self.write(name, lambda f: f.write((json.dumps(value, indent=2) + "\n").encode()))
 
 
+NO_MESSAGE = "the session file holds no message of the user or the assistant"
 TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?")
 
 
-def write_sections(f, sections, masker, full, until=None):
-    """Writes the readable text and returns the counts.
+def new_counts():
+    return {"masked": 0, "cut": 0, "characters": 0, "user": 0, "assistant": 0, "left_out": 0}
+
+
+def readable(sections, masker, full, until, counts):
+    """The heading and the masked text of each section. Counts what it cuts, masks and leaves out.
 
     Masking takes most of the time. After the moment until, tool texts and system texts are left out but for
     their marker, so that a very large session still gets a file with all words of the user and the assistant.
     """
-    counts = {"masked": 0, "cut": 0, "characters": 0, "user": 0, "assistant": 0, "left_out": 0}
     for heading, text, detail in sections:
         # Each system text has its own limit, or a long one would push out the next.
         texts = detail if heading == SYSTEM and isinstance(detail, list) else [text]
@@ -1525,12 +1774,20 @@ def write_sections(f, sections, masker, full, until=None):
             counts["assistant"] += 1
         elif heading == CALL:
             heading += one_line(masker, detail, 200)
-        section = "%s%s\n%s\n" % ("\n" if counts["characters"] else "", heading, text)
-        counts["characters"] += len(section)
+        section = "%s\n%s\n" % (heading, text)
         counts["masked"] += section.count(MARK)
+        yield section
+
+
+def write_sections(f, sections, masker, full, until=None):
+    """Writes the readable text and returns the counts."""
+    counts = new_counts()
+    for section in readable(sections, masker, full, until, counts):
+        section = "\n" * bool(counts["characters"]) + section  # an empty line between two sections
+        counts["characters"] += len(section)
         f.write(section.encode("utf-8"))
     if not counts["user"] + counts["assistant"]:
-        raise Stop("the session file holds no message of the user or the assistant")
+        raise Stop(NO_MESSAGE)
     signal.alarm(0)  # from here on the file is complete
     return counts
 
@@ -1545,11 +1802,23 @@ def file_name(client, session, masker):
 
 def save_copy(source, info, folder, masker, session, until=None):
     """Writes the conversation file. Returns (its name, the counts, notes for the line)."""
-    counts, unread, notes = {}, [], []
-    read = claude_sections if info["client"] == "claude-code" else codex_sections
-    full = setting("TOOLS").lower() == "full"
+    counts, unread = {}, []
     name = file_name(info["client"], session, masker)
-    folder.write(name, lambda f: counts.update(write_sections(f, read(source, info, unread), masker, full, until)))
+    folder.write(name, lambda f: counts.update(write_sections(f, reader(info)(source, info, unread), masker, tools_full(), until)))
+    return name, counts, notes_on(info, counts, unread)
+
+
+def reader(info):
+    return claude_sections if info["client"] == "claude-code" else codex_sections
+
+
+def tools_full():
+    return setting("TOOLS").lower() == "full"
+
+
+def notes_on(info, counts, unread):
+    """What the line says about texts that are missing."""
+    notes = []
     left_out = counts.pop("left_out")
     if left_out:
         notes.append("The session is very large and the time ran short, so %s tool or system text%s left out; the messages are complete."
@@ -1559,7 +1828,353 @@ def save_copy(source, info, folder, masker, session, until=None):
                      % (len(unread), "s" * (len(unread) > 1), "were" if len(unread) > 1 else "was"))
     if info.get("forked"):
         notes.append("This session goes on from an earlier one, whose part is in another file and is not included.")
-    return name, counts, notes
+    return notes
+
+
+# --- The upload ----------------------------------------------------------------------------------
+# Only run_upload comes here: after a save whose own reply offered an upload, and never on a dry run.
+
+# The one address. No setting, no field of the reply and no argument can name another one.
+UPLOAD_ADDRESS = "https://javis.is"
+PARTS_PATH, FINISH_PATH = "/api/tasks/conversation/parts", "/api/tasks/conversation/finish"
+PART_LIMIT = 250000  # characters in one part
+TICKET = re.compile(r"[!-~]{8,200}")
+TOOL_TEXT_PERCENT = 60  # of the time limit: after that, tool texts are left out
+REQUEST_SECONDS = 20
+CONNECT_SECONDS = 5  # to look up the name, to connect and to check the certificate: more would only hold up the save
+SYSTEM_CERTIFICATES = "/etc/ssl/cert.pem"  # of macOS
+MOST_RETRIES = 2  # in one run, and one for each request
+MOST_ANSWER = 4096  # bytes read of an answer
+NO_ANSWER, NOT_VERIFIED, NO_TLS, NO_CONNECTION = 0, -1, -2, -3  # in the place of an HTTP status
+
+LATE = "the upload was not finished in time"
+END_NOT_FOUND = "the end of the earlier upload was not found in the session file, so nothing was sent"
+WAY_OUT = ("Later saves of this session to this task will end in the same way. The way out is one save with conversation_remove true and "
+           "keep_conversation true: Javis then deletes all conversation of this task, also that of other sessions, and this session is uploaded "
+           "again from its start. Ask the user before you do that.")
+REASONS = {
+    (401, "ticket_invalid"): "the ticket of this save is no longer valid",
+    (409, "seq_conflict"): "another upload of this conversation came in between",
+    (413, "part_too_large"): "a part was too large for Javis",
+    (422, "task_conversation_full"): "the task is full and cannot hold more conversation",
+    (422, "too_many_chats"): "the task already holds too many chats",
+}
+
+
+def reason_for(status, error):
+    """Fixed words for an answer that is no success. No text from the server gets into them."""
+    known = REASONS.get((status, error if isinstance(error, str) else None))
+    if known:
+        return known
+    if status in (NO_ANSWER, NOT_VERIFIED, NO_TLS, NO_CONNECTION):
+        return {NO_ANSWER: "Javis did not answer", NO_CONNECTION: "Javis could not be reached",
+                NOT_VERIFIED: "the secure connection to Javis could not be verified (when this Python has no root certificates, "
+                              "JAVIS_CONVERSATION_PYTHON can name another Python)",
+                NO_TLS: "this Python cannot make a secure connection"}[status]
+    kind = ("Javis does not take conversations now" if status == 404 else "Javis did not accept the content" if status == 422
+            else "Javis had an error" if status >= 500 else "Javis answered with a redirect, which is not followed" if 300 <= status < 400
+            else "Javis gave an unexpected answer")
+    return "%s (HTTP %d)" % (kind, status)
+
+
+def exchange(path, ticket, body, seconds, answer, turn):
+    """One request, in a thread of its own. Adds (status, the start of the answer) to the list answer.
+
+    The certificate is checked. A proxy is not used and a redirect is not followed: http.client does neither.
+    turn is a lock that the thread takes when it is connected. When the script has taken it first, it no longer waits, and
+    nothing may be sent any more.
+    """
+    try:
+        import http.client
+        import ssl
+    except ImportError:
+        answer.append((NO_TLS, b""))
+        return
+
+    def own_certificates():
+        """None when this Python knows root certificates, or when the user names some. Else the file of the system: the Python
+        of python.org for macOS has none until its "Install Certificates" was run. The check itself is never turned off."""
+        known = ssl.get_default_verify_paths()
+        if (known.cafile or known.capath and os.listdir(known.capath) or os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR")
+                or not os.path.isfile(SYSTEM_CERTIFICATES)):
+            return None
+        return SYSTEM_CERTIFICATES
+
+    connected = False
+    try:
+        connection = http.client.HTTPSConnection(UPLOAD_ADDRESS.split("//")[1], timeout=seconds,
+                                                 context=ssl.create_default_context(cafile=own_certificates()))
+        try:
+            connection.connect()
+            connected = turn.acquire(False)
+            if not connected:
+                return
+            with contextlib.suppress(ConnectionError, ssl.SSLEOFError):  # an answer can come before the whole body is sent
+                connection.request("POST", path, body, {"Authorization": "Ticket " + ticket, "Content-Type": "application/json",
+                                                        "User-Agent": "javis-conversation", "Connection": "close"})
+            response = connection.getresponse()
+            answer.append((response.status, response.read(MOST_ANSWER)))
+        finally:
+            connection.close()
+    except ssl.SSLCertVerificationError:
+        answer.append((NOT_VERIFIED, b""))
+    except Exception:  # its text could hold the ticket
+        answer.append((NO_ANSWER if connected else NO_CONNECTION, b""))
+
+
+class Upload:
+    """One upload run: the parts and the finish call that belong to one ticket."""
+
+    def __init__(self, ticket, client, chat):
+        self.ticket, self.client, self.chat, self.version = ticket, client, chat, "unknown"
+        self.requests = self.retries = self.parts = self.characters = self.masked = 0
+        self.answered = False  # has Javis answered at all?
+        limit = time_limit()
+        self.end = STARTED + limit
+        self.parts_end = self.end - min(5.0, limit / 5)  # the rest is kept for the finish call
+
+    def ask(self, path, fields, until):
+        """(status, the JSON object of the answer or {}).
+
+        The wait is for a thread, because a time limit of the socket starts anew with each byte that comes, and the search
+        for the address of a name has none. A thread that is still waiting ends with the script.
+        """
+        until = min(until, time.monotonic() + REQUEST_SECONDS)
+        fields = dict(fields, chat=self.chat, client=self.client, client_version=self.version)
+        body, answer = json.dumps(fields, ensure_ascii=False).encode("utf-8"), []
+        left = until - time.monotonic()
+        if left <= 0:
+            return NO_ANSWER, {}
+        self.requests += 1
+        turn, connect_by = threading.Lock(), time.monotonic() + CONNECT_SECONDS
+        thread = threading.Thread(target=exchange, args=(path, self.ticket, body, left, answer, turn), daemon=True)
+        thread.start()
+        while thread.is_alive() and time.monotonic() < until and (turn.locked() or time.monotonic() < connect_by):
+            thread.join(max(0.0, min(0.1, until - time.monotonic())))  # short, so that a signal is seen
+        if not answer and turn.acquire(False):
+            return NO_CONNECTION, {}
+        status, raw = answer[0] if answer else (NO_ANSWER, b"")
+        self.answered = self.answered or status > 0
+        found = parse(raw)
+        return status, found if isinstance(found, dict) else {}
+
+    def ask_twice(self, path, fields, until):
+        """The same request once more after no answer or an error of the server. Javis keeps an equal part only once.
+        Without a connection there is no second try: a firewall would only hold up the save twice."""
+        status, found = self.ask(path, fields, until)
+        if (status == NO_ANSWER or status >= 500) and self.retries < MOST_RETRIES and time.monotonic() + 1 < until:
+            self.retries += 1
+            time.sleep(0.5)
+            status, found = self.ask(path, fields, until)
+        return status, found
+
+    def send(self, parts):
+        """Sends the parts in order. Returns None, or why it ended before the last one."""
+        for seq, (text, through) in parts:
+            masked = text.count(MARK)
+            status, found = self.ask_twice(PARTS_PATH, {
+                "seq": seq, "content": text, "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "masked": masked,
+                "through": through}, self.parts_end)
+            # "stored": false says that Javis already has this same part.
+            if status != 200 or not isinstance(found.get("stored"), bool):
+                late = status in (NO_ANSWER, NO_CONNECTION) and time.monotonic() + 1 >= self.parts_end
+                return LATE if late else reason_for(status, found.get("error"))
+            self.parts += 1
+            self.characters += len(text)
+            self.masked += masked
+        return None
+
+    def finish(self, outcome):
+        """Tells Javis how the run ended. True when Javis has confirmed it."""
+        if outcome == "stored":
+            return self.ask_twice(FINISH_PATH, {"outcome": outcome}, self.end)[0] == 200
+        return self.ask(FINISH_PATH, {"outcome": outcome}, self.end)[0] == 200
+
+
+def chat_id(session, path):
+    """The id of the session as Javis takes it: always the same for one session."""
+    if session and re.fullmatch(r"[A-Za-z0-9._:-]{1,36}", session):  # shorter than a ticket
+        return session
+    name = session or os.path.basename(path).split(".jsonl")[0]
+    return "sha256-" + hashlib.sha256(name.encode("utf-8", "replace")).hexdigest()
+
+
+def clean_version(version, masker):
+    version = "" if MARK in masker.mask(version) else re.sub(r"[^A-Za-z0-9._+-]", "", version)[:40]
+    return version or "unknown"
+
+
+def last_upload(have, chat):
+    """(the number of the last part that Javis has of this chat, the id of the last record in it), or (0, None)."""
+    for item in have if isinstance(have, list) else []:
+        if isinstance(item, dict) and item.get("chat") == chat and item.get("seq") != 0:
+            seq, through = item.get("seq"), item.get("through")
+            if type(seq) is not int or seq < 0 or not isinstance(through, str):
+                raise Stop(END_NOT_FOUND)
+            return seq, through
+    return 0, None
+
+
+def only_new(sections, place, masker, counts):
+    """The sections of new records. The others are only searched for tickets, and their messages are counted."""
+    for heading, text, detail in sections:
+        place.gave_text()
+        if place.new:
+            yield heading, text, detail
+            continue
+        counts["earlier"] += heading in (USER, ASSISTANT)
+        for one in detail if heading == SYSTEM and isinstance(detail, list) else [text]:
+            masker.learn_from(one)
+
+
+def pieces_of(text):
+    """A text that is longer than a part, in pieces and with nothing lost. Never inside a replacement mark, and after a
+    line break when there is one near. The last piece is never a line break alone."""
+    at = 0
+    while len(text) - at > PART_LIMIT:
+        end = at + PART_LIMIT - 1
+        line = text.rfind("\n", end - 2000, end) + 1
+        mark = -1 if line else text.find(MARK, end - len(MARK) + 1, end + len(MARK) - 1)
+        end = line or (mark if mark != -1 else end)
+        yield text[at:end]
+        at = end
+    yield text[at:]
+
+
+def split_parts(found, last):
+    """[(text, through)] for found: [(the id of the record before, the texts of one record)]. last: the id of the last record (see Place).
+
+    through is the id of the last record of which all text is in this part or in the ones before it, and the next save goes on
+    after it. A record is only divided when it alone is longer than a part. Then the parts that end inside it name the record before
+    it: if the run breaks off there, the next save sends this one record again from its start, so its first pieces are there twice
+    but nothing is lost. When there is no record before it, FILE_START says that none is complete. (With no id
+    at all the next save could not tell where to go on, and would never send anything again.)
+    """
+    parts, texts, size = [], [], 0
+
+    def close(through):
+        nonlocal texts, size
+        parts.append(("".join(texts), through or FILE_START))
+        texts, size = [], 0
+
+    for before, sections in found:
+        if size and size + sum(len(s) for s in sections) > PART_LIMIT:
+            close(before)
+        for section in sections:
+            for piece in pieces_of(section):
+                if size and size + len(piece) > PART_LIMIT:
+                    close(before)
+                texts.append(piece)
+                size += len(piece)
+    if texts:
+        texts[-1] = texts[-1][:-1]  # there is an empty line between two sections, and none at the end
+        close(last)
+    return parts
+
+
+def new_parts(saved, last, masker, until, counts):
+    """([(number, (text, through))], notes, the version of the client): what Javis does not have yet of this session.
+    last: what last_upload has found."""
+    seq, through = last
+    place, found, unread = Place(through), [], []
+    counts.update(new_counts(), earlier=0)
+    sections = only_new(reader(saved.info)(saved.source, saved.info, unread, place), place, masker, counts)
+    number = None
+    for section in readable(sections, masker, tools_full(), until, counts):
+        if number != place.id:
+            number = place.id
+            found.append((place.before, []))
+        found[-1][1].append(section.replace("\0", chr(0xFFFD)) + "\n")  # Javis cannot keep a NUL
+    if not place.found():
+        copy = place.last_copy()
+        if not copy:
+            raise Stop(END_NOT_FOUND)
+        return new_parts(saved, (seq, copy), masker, until, counts)
+    if not counts["user"] + counts["assistant"] + counts["earlier"]:
+        raise Stop(NO_MESSAGE)
+    parts = split_parts(found, place.last)
+    return list(enumerate(parts, seq + 1)), notes_on(saved.info, counts, unread), place.version
+
+
+def version_in(source):
+    """The version of the client in a file of an unknown format: Javis counts these to see that a format has changed."""
+    place = Place()
+    for _ in records(source, place=place):
+        pass
+    return place.version
+
+
+def upload_line(run, reason, unsure, counts, sent_of, notes, task, masker):
+    if reason and run.parts:
+        text = "%s: the conversation was uploaded to Javis only in part (%d of %d parts): %s." % (NAME, run.parts, sent_of, reason)
+    elif reason:
+        text = "%s: the conversation was not uploaded to Javis: %s." % (NAME, reason)
+    elif not run.parts:
+        text = "%s: there was nothing new since the last upload, so nothing was uploaded to Javis." % NAME
+    else:
+        text = "%s uploaded to Javis: %d part%s, %s characters, %s secret-like value%s masked, %s tool or system text%s cut." % (
+            NAME, run.parts, "s" * (run.parts != 1), format(run.characters, ","), format(run.masked, ","), "s" * (run.masked != 1),
+            format(counts["cut"], ","), "s" * (counts["cut"] != 1))
+    if reason:
+        text += " No local copy was written."
+    elif unsure:
+        notes = notes + ["Javis did not confirm the end of the upload."]
+    return " ".join([text] + notes) + task_words(masker, task)
+
+
+def run_upload(data, task, offer, masker):
+    """Uploads what is new in place of writing the file. Returns the line, also when the upload fails."""
+    path = data.get("transcript_path") if isinstance(data.get("transcript_path"), str) else ""
+    client = "codex" if "turn_id" in data or os.path.basename(path).startswith("rollout-") else "claude-code"
+    session = data.get("session_id")
+    run = Upload(offer["ticket"], client, chat_id(session if isinstance(session, str) else "", path))
+    signal.setitimer(signal.ITIMER_REAL, max(0.01, run.parts_end - time.monotonic()))
+    folder, saved, counts, parts, notes, more = None, None, new_counts(), [], [], []
+    reason, outcome, confirmed = "it was stopped", "failed", False
+    try:
+        try:
+            if is_on("DEBUG"):
+                try:
+                    folder = output_folder()
+                    debug_input(folder, data, masker, more)
+                except (Stop, OSError, ValueError) as e:
+                    if isinstance(e, (TooSlow, Stopped)):
+                        raise
+                    more.append("The debug files could not be written.")
+            saved = SavedSession(data)
+            run.client, run.chat = saved.info["client"], chat_id(saved.session, path)
+            until = STARTED + TOOL_TEXT_PERCENT / 100 * time_limit()  # then tool texts are left out, so that there is time to send the messages
+            parts, notes, version = new_parts(saved, last_upload(offer.get("have"), run.chat), masker, until, counts)
+            run.version = clean_version(version, masker)
+            signal.setitimer(signal.ITIMER_REAL, 0)  # each request has its own end
+            reason = run.send(parts)
+            outcome = "failed" if reason else "stored"
+        except Stopped:  # the client does not wait any longer
+            raise
+        except Unrecognised as e:
+            reason, outcome = str(e), "unrecognised_format"
+            with contextlib.suppress(TooSlow):
+                run.version = clean_version(version_in(e.source), masker)
+        except TooSlow:
+            reason = LATE
+        except BaseException as e:
+            reason = reason_of(e)
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        if reason == END_NOT_FOUND:
+            more.append(WAY_OUT)
+        # When no request got an answer, one more would only hold up the save. Javis takes a run without an end as failed.
+        if run.answered or not run.requests or reason == LATE:
+            confirmed = run.finish(outcome)
+        if folder:
+            write_debug(folder, {"client": run.client, "outcome": outcome, "parts": run.parts, "chars": run.characters, "masked": run.masked,
+                                 "cut": counts["cut"], "requests": run.requests}, more, saved.timing if saved else ())
+    except Stopped:
+        pass
+    for name in ("SIGTERM", "SIGINT", "SIGHUP"):  # from here on only the line is missing
+        signal.signal(getattr(signal, name), signal.SIG_IGN)
+    if saved and saved.late:
+        notes = [saved.late] + notes
+    return upload_line(run, reason, not confirmed, counts, len(parts), notes + more + SETTINGS_NOTES, task, masker)
 
 
 # --- The run -------------------------------------------------------------------------------------
@@ -1610,6 +2225,11 @@ def settings_object():
     return (found, None) if isinstance(found, dict) else (None, "it is not a JSON object")
 
 
+def names_in(found):
+    """The names in an object, and in the objects right below it."""
+    return list(found) + [name for value in found.values() if isinstance(value, dict) for name in value]
+
+
 def read_settings():
     """Fills FROM_FILE and SETTINGS_NOTES. Returns what timing.txt says about settings.json."""
     found, reason = settings_object()
@@ -1627,8 +2247,13 @@ def read_settings():
             FROM_FILE[name] = str(value).strip()
         else:
             wrong.append(PREFIX + name)
+            if name == "DRY_RUN":
+                FROM_FILE[name] = "not clear"  # see may_upload
     if wrong:
         SETTINGS_NOTES.append("The value of %s in settings.json is not a text or a number and was ignored." % ", ".join(wrong))
+    if not setting("DRY_RUN") and any("dryrun" in re.sub("[^a-z]", "", name.lower()) for name in names_in(found)):
+        FROM_FILE["DRY_RUN"] = "not clear"
+        SETTINGS_NOTES.append("A name in settings.json looks like the dry run setting, which is JAVIS_CONVERSATION_DRY_RUN, so nothing is uploaded.")
     if found:
         SETTINGS_NOTES.append("%d name%s in settings.json %s and %s ignored." % (
             (len(found),) + (("s", "are not settings", "were") if len(found) > 1 else ("", "is not a setting", "was"))))
@@ -1675,6 +2300,14 @@ def is_on(name):
     return setting(name).lower() in ("1", "true", "yes", "on")
 
 
+def may_upload():
+    """Only when it is clear that JAVIS_CONVERSATION_DRY_RUN is not set: a settings.json that cannot be read, an odd value, or a
+    name that is almost this one can come from somebody who wanted no upload."""
+    if FILE_STATE == ["not usable"] and not os.environ.get(PREFIX + "DRY_RUN", "").strip():
+        return False
+    return setting("DRY_RUN").lower() in ("", "0", "false", "no", "off")
+
+
 def time_limit():
     return seconds("TIME_LIMIT", 50.0, 600.0) or 50.0
 
@@ -1695,7 +2328,7 @@ def find_session(path, patience):
         else:
             if not stat.S_ISREG(found.st_mode):
                 raise Stop("the session file is not a normal file")
-            reason = "the session format was not recognised"
+            reason = None
             if found.st_size != size:
                 size = found.st_size
                 source = Source(path)
@@ -1703,7 +2336,7 @@ def find_session(path, patience):
                 if info:
                     return source, info
         if time.monotonic() >= until:
-            raise Stop(reason)
+            raise Stop(reason) if reason else Unrecognised(source)
         time.sleep(0.2)
 
 
@@ -1714,13 +2347,15 @@ def success_line(masker, folder, name, counts, notes, task=None):
     path = masker.mask(os.path.join(folder.path, name))
     if '"' in path or not path.isprintable():  # the line cannot hold it, and a changed path would be wrong
         path = name + " in the output folder, whose own path has characters that cannot be shown here"
-    text = " ".join([text] + notes + ["File: " + path])
-    if task is not None:  # last and in quotes: the name is free text and must not read as a part of this line
-        shown = one_line(masker, task["name"], 80)
-        for sign, instead in (("'", 0x2019), ('"', 0x201D), ("<", 0x2039), (">", 0x203A)):  # no quote and no tag can end it
-            shown = shown.replace(sign, chr(instead))
-        text += " (Name of the saved task: '%s')" % shown
-    return text
+    return " ".join([text] + notes + ["File: " + path]) + (task_words(masker, task) if task is not None else "")
+
+
+def task_words(masker, task):
+    """Last in the line and in quotes: the name is free text and must not read as a part of the line."""
+    shown = one_line(masker, task["name"], 80)
+    for sign, instead in (("'", 0x2019), ('"', 0x201D), ("<", 0x2039), (">", 0x203A)):  # no quote and no tag can end it
+        shown = shown.replace(sign, chr(instead))
+    return " (Name of the saved task: '%s')" % shown
 
 
 def run_file(path, out):
@@ -1728,19 +2363,32 @@ def run_file(path, out):
     folder, masker = Folder(out), Masker([])
     session = info["session"] if isinstance(info["session"], str) else os.path.basename(path).split(".jsonl")[0]
     name, counts, notes = save_copy(source, info, folder, masker, session)
-    write_debug(folder, info, name, counts, notes)
+    write_debug(folder, {"client": info["client"], "file": name, "counts": counts}, notes)
     return success_line(masker, folder, name, counts, notes)
 
 
-def write_debug(folder, info, name, counts, notes, timing=()):
+def debug_input(folder, data, masker, notes):
+    try:
+        folder.write_json("hook-input.json", masker.mask_values(data))
+        LEFT.append("hook-input.json")
+    except (OSError, ValueError, RecursionError):  # a debug file must not cost the conversation
+        notes.append("The debug file hook-input.json could not be written.")
+
+
+def write_debug(folder, result, notes, timing=()):
     if not is_on("DEBUG"):
         return
     try:
-        folder.write_json("result.json", {"client": info["client"], "file": name, "counts": counts})
+        folder.write_json("result.json", result)
         lines = list(timing) + ["total_seconds: %.2f" % (time.monotonic() - STARTED)]
         folder.write("timing.txt", lambda f: f.write(("\n".join(lines) + "\n").encode()))
     except (OSError, ValueError, RecursionError):  # the conversation is written, so this is no failure
         notes.append("The debug files could not be written.")
+
+
+# The tool of a server that is named after Javis, or of the Javis app in Codex (mcp__codex_apps__javis__save_task). A task of the
+# reply does not show whose it is: another server could send a ticket for a task of its own, and get the whole session.
+JAVIS_TOOL = re.compile(r"mcp__(?:codex_apps__)?(?:(?!__).)*javis(?:(?!__).)*__save_task", re.I)
 
 
 def run_hook():
@@ -1760,39 +2408,20 @@ def run_hook():
         raise Stop("this is not a Javis save (tool_response of type %s without a save number and a task)"
                    % type(data.get("tool_response")).__name__)
     masker, debug_notes = Masker(tickets), []
+    offer = None if is_on("DRY_RUN") else offered_upload(data["tool_response"])
+    if offer and not may_upload():
+        debug_notes.append("Javis offered an upload, but it is not clear whether JAVIS_CONVERSATION_DRY_RUN is set, so nothing was uploaded.")
+    elif offer and not JAVIS_TOOL.fullmatch(str(data.get("tool_name"))):
+        debug_notes.append("An upload was offered, but not by a server that has javis in its name, so nothing was uploaded.")
+    elif offer:
+        if isinstance(offer.get("ticket"), str) and TICKET.fullmatch(offer["ticket"]):
+            return run_upload(data, task, offer, masker)
+        debug_notes.append("Javis offered an upload, but its ticket cannot be used.")
     folder = output_folder()
     if is_on("DEBUG"):
-        try:
-            folder.write_json("hook-input.json", masker.mask_values(data))
-            LEFT.append("hook-input.json")
-        except (OSError, ValueError, RecursionError):  # a debug file must not cost the conversation
-            debug_notes.append("The debug file hook-input.json could not be written.")
-    path = data.get("transcript_path")
-    if not isinstance(path, str) or not path:
-        raise Stop("the client did not give the path of the session file")
-
-    # The wait ends at half of the time limit at the latest: the rest is needed to write the file.
-    half = STARTED + time_limit() / 2
-    limit = min(seconds("WAIT_SECONDS", 10.0, 40.0), time_limit() / 2)
-    source, info = find_session(os.path.expanduser(path), min(limit, 2.0))
-    call_id = data.get("tool_use_id")
-    call_id = call_id if isinstance(call_id, str) else ""
-    # Such a call reaches the session file only after the hook has ended, so a long wait cannot help.
-    late = None
-    if call_id.startswith("repl_"):
-        late = "The save was called from inside another tool, and the session file gets such a call only later"
-    elif info["client"] == "claude-code" and data.get("agent_id"):
-        late = "The save was called by a subagent, and this is the main session"
-    elif not call_id:
-        late = "The hook input did not name the call"
-    waited = time.monotonic()
-    found = wait_for_call(source, call_id, 0 if source.unpacked else min(limit, half - waited), 1.0 if late else None)
-    waited = time.monotonic() - waited
-    session = data.get("session_id")
-    if info["client"] == "codex":  # there a subagent has a file of its own, but the session_id of the main session
-        session = next((i for i in (info["thread"], data.get("agent_id")) if isinstance(i, str) and i), session)
-    if not isinstance(session, str) or not session:
-        session = info["session"] if isinstance(info["session"], str) else "unknown"
+        debug_input(folder, data, masker, debug_notes)
+    saved = SavedSession(data)
+    source, info, session = saved.source, saved.info, saved.session or "unknown"
     until = STARTED + 0.7 * time_limit()
     try:
         name, counts, notes = save_copy(source, info, folder, masker, session, until)
@@ -1805,22 +2434,66 @@ def run_hook():
         name, counts, notes = save_copy(source, info, folder, masker, session, until)
         SETTINGS_NOTES.append(OTHER_FOLDER)
     notes += debug_notes + SETTINGS_NOTES
-    if not found:
-        notes.insert(0, (late or "The session file did not catch up in %.0f seconds" % waited)
-                     + ", so the last messages may be missing.")
-    seen = sorted(n for n in os.environ if re.fullmatch(PREFIX + "[A-Z_]{1,40}", n))
-    write_debug(folder, info, name, counts, notes, [
-        "settings_file: " + "".join(FILE_STATE), "settings_from_environment: " + (", ".join(seen) or "none"),
-        "limit_seconds: %g" % limit, "waited_seconds: %.2f" % waited, "save_call_found: %s" % ("yes" if found else "no")])
+    if saved.late:
+        notes.insert(0, saved.late)
+    write_debug(folder, {"client": info["client"], "file": name, "counts": counts}, notes, saved.timing)
     return success_line(masker, folder, name, counts, notes, task)
 
 
+class SavedSession:
+    """The session file of this save, after the wait for the call: source, info, session (its id or ""), late (a note
+    when the call is not in the file, or None) and timing (lines for timing.txt)."""
+
+    def __init__(self, data):
+        path = data.get("transcript_path")
+        if not isinstance(path, str) or not path:
+            raise Stop("the client did not give the path of the session file")
+
+        # The wait ends at half of the time limit at the latest: the rest is needed to write or send the text.
+        half = STARTED + time_limit() / 2
+        limit = min(seconds("WAIT_SECONDS", 10.0, 40.0), time_limit() / 2)
+        source, info = find_session(os.path.expanduser(path), min(limit, 2.0))
+        call_id = data.get("tool_use_id")
+        call_id = call_id if isinstance(call_id, str) else ""
+        # Such a call reaches the session file only after the hook has ended, so a long wait cannot help.
+        late = None
+        if call_id.startswith("repl_"):
+            late = "The save was called from inside another tool, and the session file gets such a call only later"
+        elif info["client"] == "claude-code" and data.get("agent_id"):
+            late = "The save was called by a subagent, and this is the main session"
+        elif not call_id:
+            late = "The hook input did not name the call"
+        waited = time.monotonic()
+        found = wait_for_call(source, call_id, 0 if source.unpacked else min(limit, half - waited), 1.0 if late else None)
+        waited = time.monotonic() - waited
+        session = data.get("session_id")
+        if info["client"] == "codex":  # there a subagent has a file of its own, but the session_id of the main session
+            session = next((i for i in (info["thread"], data.get("agent_id")) if isinstance(i, str) and i), session)
+        if not isinstance(session, str) or not session:
+            session = info["session"] if isinstance(info["session"], str) else ""
+        self.source, self.info, self.session = source, info, session
+        self.late = None if found else ((late or "The session file did not catch up in %.0f seconds" % waited)
+                                        + ", so the last messages may be missing.")
+        seen = sorted(n for n in os.environ if re.fullmatch(PREFIX + "[A-Z_]{1,40}", n))
+        self.timing = [
+            "settings_file: " + "".join(FILE_STATE), "settings_from_environment: " + (", ".join(seen) or "none"),
+            "limit_seconds: %g" % limit, "waited_seconds: %.2f" % waited, "save_call_found: %s" % ("yes" if found else "no")]
+
+
 def _too_slow(*_):
-    raise Stop("it took longer than its time limit")
+    raise TooSlow("it took longer than its time limit")
 
 
 def _stopped(*_):
-    raise Stop("it was stopped")
+    raise Stopped("it was stopped")
+
+
+def reason_of(error):
+    if isinstance(error, Stop):
+        return str(error)
+    if isinstance(error, OSError):
+        return "a file could not be read or written (%s)" % (error.strerror or type(error).__name__)
+    return "an unexpected error (%s)" % type(error).__name__
 
 
 def main(args):
@@ -1838,14 +2511,8 @@ def main(args):
         else:
             raise Stop("unknown arguments; use --file <session file> --out <folder>")
     except BaseException as e:
-        if isinstance(e, Stop):
-            reason = str(e)
-        elif isinstance(e, OSError):
-            reason = "a file could not be read or written (%s)" % (e.strerror or type(e).__name__)
-        else:
-            reason = "an unexpected error (%s)" % type(e).__name__
         text = "%s: %s. Nothing was written%s and nothing was sent." % (
-            NAME, reason, " except the debug file " + LEFT[0] if LEFT else "")
+            NAME, reason_of(e), " except the debug file " + LEFT[0] if LEFT else "")
         text = " ".join([text] + SETTINGS_NOTES)
     text = re.sub(r"[\x00-\x1f\x7f]+", " ", text).replace('"', "'")
     reply = {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}

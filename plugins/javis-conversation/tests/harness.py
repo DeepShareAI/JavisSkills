@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 
 import fixtures as fx
@@ -14,6 +15,8 @@ PLUGIN = os.path.dirname(HERE)
 PLUGINS = os.path.dirname(PLUGIN)
 LAUNCHER = os.path.join(PLUGIN, "scripts", "javis-conversation")
 SCRIPT = os.path.join(PLUGIN, "scripts", "javis_conversation.py")
+DRIVER = os.path.join(HERE, "upload_driver.py")
+DRY = {"JAVIS_CONVERSATION_DRY_RUN": "1"}
 
 
 class Failed(Exception):
@@ -162,7 +165,20 @@ def finish(folder, process, data):
 
 
 def run(folder, data=b"", extra=None, args=()):
+    """The shipped launcher. It would really upload to Javis, so an input with a ticket is only taken with a dry run."""
+    text = data if isinstance(data, bytes) else json.dumps(data).encode()
+    if b"conversation_upload" in text and (extra or {}).get("JAVIS_CONVERSATION_DRY_RUN") != "1":
+        raise Failed("a test with a ticket must be a dry run or use upload()")
     return finish(folder, launch(folder, extra, args), data)
+
+
+def start_upload(folder, address, extra=None, args=()):
+    return launch(folder, extra, ["-I", DRIVER, SCRIPT, address] + list(args), launcher=sys.executable)
+
+
+def upload(folder, address, data, extra=None, args=()):
+    """The shipped script, but with a test listener at the address in place of Javis."""
+    return finish(folder, start_upload(folder, address, extra, args), data)
 
 
 def convert(folder, records, extra=None):

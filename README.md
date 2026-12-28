@@ -3,7 +3,7 @@
 Two plugins for the Javis ecosystem. Both install in **Claude Code / Claude Desktop** and in **Codex** from this one repo:
 
 - **`javis-skills`**: three skills and the `javis-mcp` connector.
-- **`javis-conversation`**: one hook. After you save a task to Javis, it writes a readable copy of the session to a file on your machine. It sends nothing. See [its README](plugins/javis-conversation/README.md).
+- **`javis-conversation`**: one hook. After you save a task to Javis, it uploads what is new in the session to that task when Javis offers an upload. Otherwise it writes a readable copy to a file on your machine and sends nothing. What is uploaded, and how to stop it: see [its README](plugins/javis-conversation/README.md).
 
 You can install either one without the other.
 
@@ -19,7 +19,7 @@ The three skills and the connector belong to the `javis-skills` plugin: the skil
 | `javis-brainstorming` | Skill | Intent-aware brainstorming that first branches on whether you're **writing a piece** for an audience or **clarifying a concept** for yourself. The write branch stays format-aware (reports, articles, news pieces, blog posts); the clarify branch runs its own concept trunk and produces a **clarification brief**. Pulls Javis transcripts via the connector, accepts user files, and can read a Javis **wiki page and then its linked resources one at a time** as a source stream. Writes a structured brief (`…-brief.md` or `…-clarification.md`) to `briefs/`. Does not draft prose. |
 | `javis-skill-creator` _(v0.4.2)_ | Skill | Scaffolds new HiJavis (openclaw) skills that follow the periodic-push loop (cron → Node script → POST `/api/agent/push` → Socket.IO → iOS). Runs a Phase 0 feasibility gate (warns + suggests workarounds for anything the architecture can't support, then offers a degraded build) before walking through 7 questions and generating a bundle under `${JAVIS_SKILL_BASE_DIR:-$HOME}/ClawSkills/<slug>/`; validates with lint + dry-run. Set `JAVIS_SKILL_BASE_DIR` in your shell rc to point at your personal ClawSkills registry parent (defaults to `$HOME`). |
 | `javis-mcp` | Connector | Remote MCP server at `https://mcp.javis.is/mcp`. Voice sessions, transcripts, group transcripts, summaries, full-text search, plus `wiki_*` tools for reading Javis wiki pages and their linked resources. |
-| `javis-conversation` | Hook | After a Javis `save_task`, writes the Claude Code or Codex session to a local Markdown file. Sends nothing. macOS and Linux, needs `python3`. |
+| `javis-conversation` | Hook | After a Javis `save_task`, uploads what is new in the Claude Code or Codex session to the task when Javis offers an upload. Otherwise writes a local Markdown file and sends nothing. macOS and Linux, needs `python3`. |
 
 ## Repo layout
 
