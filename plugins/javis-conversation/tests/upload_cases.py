@@ -24,6 +24,7 @@ from harness import check, equal
 OTHER_CHAT = "99999999-2222-4333-8444-555555555555"
 SECRETS = ["token=UPLOADPROOFSECRET0123456789abcdef", "Bearer UPLOADPROOFSECRETabcdef0123456789",
            '{"api_key": "UPLOADPROOFSECRET99887766aabbcc"}']
+FORMAT_LINE = "<!-- javis-conversation format 2 -->\n"  # R46: every part starts with it
 
 
 def read(*parts):
@@ -49,8 +50,15 @@ def through_of(folder):
     return [json.loads(m) for m in re.findall(r'"through": (null|"[^"]*")', read(folder, "requests.log"))]
 
 
+def body(text):
+    """A part without its format line, which it must start with."""
+    check(text.startswith(FORMAT_LINE), "a part starts with %.60r" % text)
+    return text[len(FORMAT_LINE):]
+
+
 def in_order(texts):
-    return "".join(texts[n] for n in sorted(texts))
+    """The text of the parts as Javis joins it."""
+    return "".join(body(texts[n]) for n in sorted(texts))
 
 
 def save(folder, path, have=(), extra=None, call_id=fx.CALL_ID, args=(), **options):
@@ -146,7 +154,7 @@ def up_2():
     texts = uploaded(run, javis, 3)
     for number, text in texts.items():
         check(len(text) <= 250000, "part %d has %d characters" % (number, len(text)))
-        check(re.match(r"## User|## Assistant|## System|### Tool", text), "part %d starts with %.40r" % (number, text))
+        check(re.match(r"## User|## Assistant|## System|### Tool", body(text)), "part %d starts with %.80r" % (number, text))
     same_as_dry(folder, path, texts)
     equal([l.split(" seq ")[1].split(" ")[0] if " seq " in l else l.split(" ")[-1] for l in log_lines(folder)], ["1", "2", "3", "stored"], "requests")
 
@@ -202,7 +210,7 @@ def up_4():
     texts = uploaded(run, javis, 1)
     equal(list(texts), [3], "numbers of the parts")
     only_new_words(texts)
-    check(texts[3].startswith("## Assistant\nFIXTURE-NEW-1"), "the part starts with %.50r" % texts[3])
+    check(body(texts[3]).startswith("## Assistant\nFIXTURE-NEW-1"), "the part starts with %.80r" % texts[3])
     equal(through_of(folder), [s.records[-1]["uuid"]], "through")
 
 
@@ -389,7 +397,7 @@ def up_10():
     texts = uploaded(run, javis, 2)
     equal(sorted(texts), [2, 3], "numbers of the parts")
     only_new_words(texts)
-    check(sent(first)[1] + in_order(texts) == dry(h.folder_of(root, "whole"), path).text, "both runs together are not the whole session")
+    check(body(sent(first)[1]) + in_order(texts) == dry(h.folder_of(root, "whole"), path).text, "both runs together are not the whole session")
 
 
 # --- Edge cases ----------------------------------------------------------------------------------
@@ -798,7 +806,7 @@ def odd_characters(folder):
     run, javis = save(folder, path)
     texts = uploaded(run, javis, 1)
     check("half " + chr(0xFFFD) + " nul " + chr(0xFFFD) + " end" in texts[1] and "😀" * 240000 in texts[1], "the words around odd characters")
-    equal(texts[1], dry(h.folder_of(folder, "dry"), path).text.replace(chr(0), chr(0xFFFD)), "the part")
+    equal(body(texts[1]), dry(h.folder_of(folder, "dry"), path).text.replace(chr(0), chr(0xFFFD)), "the part")
 
 
 def sizes_at_the_limit(folder):
@@ -806,20 +814,21 @@ def sizes_at_the_limit(folder):
     script = h.load_script()
     limit = script.PART_LIMIT
     equal(limit, 250000, "the limit")
+    room = limit - len(FORMAT_LINE)  # the format line counts in the size of a part
 
     def split(*records):
         found = [("r%d" % n if n else None, [text + "\n" for text in texts]) for n, texts in enumerate(records)]
         parts = script.split_parts(found, "last")
-        equal("".join(t for t, _ in parts), "\n".join(text for texts in records for text in texts), "the joined parts")
+        equal("".join(body(t) for t, _ in parts), "\n".join(text for texts in records for text in texts), "the joined parts")
         check(all(0 < len(t) <= limit for t, _ in parts), "sizes: %r" % [len(t) for t, _ in parts])
         equal(parts[-1][1], "last", "the last part")
         return [through for _, through in parts]
 
     def text(size):
-        return "#" * (size - 1) + "\n"
+        return "x" * (size - 1) + "\n"
 
-    equal(split([text(limit - 1)]), ["last"], "one part")
-    for size in (limit, limit + 1):  # with the empty line after it, or without: never a part of a line break alone
+    equal(split([text(room - 1)]), ["last"], "one part")
+    for size in (room, room + 1):  # with the empty line after it, or without: never a part of a line break alone
         check(len(split([text(size)])) == 2 and len(split([text(size)], ["## x\n"])) == 2, "a text of %d characters" % size)
     equal(split([text(100000)], [text(100000)], [text(60000)]), ["r2", "last"], "three records")
     # A record of several sections goes to the next part as a whole, when it fits in one.
@@ -827,7 +836,7 @@ def sizes_at_the_limit(folder):
     equal(split([text(10)], [text(200000), text(200000)], ["## x\n"]), ["r1", "r1", "last"], "a record of two parts")
     equal(split([text(700000)]), ["start#0", "start#0", "last"], "one record and none before it")
     for shift in range(0, len(fx.MARK) + 2):
-        long = "a" * (limit - 1 - shift) + fx.MARK + "b" * 5000
+        long = "a" * (room - 1 - shift) + fx.MARK + "b" * 5000
         pieces = list(script.pieces_of(long))
         check("".join(pieces) == long and sum(p.count(fx.MARK) for p in pieces) == 1, "a mark was divided at %d" % shift)
     lines = ("words " * 10 + "\n") * 10000
