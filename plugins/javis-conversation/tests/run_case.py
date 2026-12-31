@@ -18,6 +18,7 @@ import urllib.request  # noqa: E402
 
 import edge_cases  # noqa: E402
 import fixtures as fx  # noqa: E402
+import format_cases  # noqa: E402
 import harness as h  # noqa: E402
 import upload_cases  # noqa: E402
 import upload_listener  # noqa: E402
@@ -413,6 +414,7 @@ def tc_8():
 
 CASES = {"TC_S1_%d" % n: f for n, f in enumerate((tc_1, tc_2, tc_3, tc_4, tc_5, tc_6, tc_7, tc_8), 1)}
 CASES.update(upload_cases.CASES)
+CASES.update(format_cases.CASES)
 OF_CASE = dict(edge_cases.OF_CASE, **upload_cases.OF_CASE)
 
 

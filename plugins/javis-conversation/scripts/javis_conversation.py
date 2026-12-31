@@ -4,7 +4,8 @@ As a hook (PostToolUse of the Javis save_task) it reads the hook input on stdin,
 session file holds that call, and makes a readable text of the session with secret-like values masked.
 When the reply of this save offers an upload (conversation_upload with a ticket) and the server has javis in its
 name, what is new since the last upload goes to Javis, to the one address below, and no file is written. Else, and always with
-JAVIS_CONVERSATION_DRY_RUN=1, it writes conversation-<client>-<session>.md and sends nothing. By hand:
+JAVIS_CONVERSATION_DRY_RUN=1, it writes conversation-<client>-<session>.md and sends nothing. An upload is in format 2: see
+FORMAT_LINE. By hand:
 
     javis-conversation --file <session file> --out <folder>     (sends nothing)
 
@@ -1395,8 +1396,23 @@ def typed_command(text):
     return (name.group(1).strip() + " " + words).strip()
 
 
+IDE_START, IDE_END = re.compile(r"\s*<ide_[a-z_]+>"), re.compile(r"</ide_[a-z_]+>")
+
+
+def ide_context(text):
+    """(what an IDE put in at the start of a text, the rest). It is the open file or the selected lines, which the user did
+    not type. It ends at the last end tag, as a selected file can hold such a tag; without one, all of the text is the IDE's."""
+    if not IDE_START.match(text):
+        return "", text
+    end = max((m.end() for m in IDE_END.finditer(text)), default=len(text))
+    return text[:end].strip(), re.sub(r"\A(?:[ \t\r]*\n)+", "", text[end:])
+
+
 def claude_user_parts(text, human):
     """User words and injected text of one text block."""
+    context, rest = ide_context(text)
+    if context:
+        return [(SYSTEM, context)] + (claude_user_parts(rest, human) if rest.strip() else [])
     if not human and text.lstrip().startswith(CLAUDE_INJECTED):
         return [(SYSTEM, text)]
     command = typed_command(text)
@@ -1429,14 +1445,19 @@ REFUSAL_WORDS = re.compile(REFUSAL_LEAD + r"((?:\s|\\{1,8}n)*)([\s\S]*?)"
                            r"(?=(?:\s|\\{1,8}n){1,4}Note: The user's next message|\Z)")
 
 
-def typed_in_refusal(record, text, alone):
-    """(the tool result without them, the words the user typed when refusing the call or "")."""
+def typed_in_refusal(record, text, alone, upload):
+    """(the tool result without them, the words the user typed when refusing the call or "").
+
+    Javis takes what an upload has under "## User" as the words of the person. So in an upload a tool result is only searched
+    for them when the record of the client says that the call was refused: a file or a web page can begin with the sentence of
+    a refusal. The local file, which is only read, also takes that sentence alone."""
     typed = record.get("userFeedback")
     if isinstance(typed, str) and typed.strip() and (alone or typed in text):
         # The client puts the words at the end; a short one can also stand in its own sentence before.
         at = text.find(typed, text.find(REFUSAL_LEAD) + len(REFUSAL_LEAD) if REFUSAL_LEAD in text else 0)
         return text if at == -1 else text[:at] + text[at + len(typed):], typed
-    if not (record.get("holdsPersonsWords") or text.startswith(REFUSED)) or REFUSED not in text:
+    refused = record.get("holdsPersonsWords") or record.get("toolDenialKind") == "user-rejected"
+    if not (refused or not upload and text.startswith(REFUSED)) or REFUSED not in text:
         return text, ""
     match = REFUSAL_WORDS.search(text, text.find(REFUSED))
     if not match or not match.group(2).strip():
@@ -1483,7 +1504,7 @@ def chosen_answers(record):
     return "\n".join(w for w in words if isinstance(w, str) and w.strip())
 
 
-def claude_message(record, asked):
+def claude_message(record, asked, upload):
     message, when = part(record, "message"), record.get("timestamp")
     content = message.get("content")
     if not isinstance(content, list):
@@ -1516,7 +1537,7 @@ def claude_message(record, asked):
                 text = result_text(block.get("content"))
                 if record.get("isVirtual") and not text.strip():
                     text = nested_text(record.get("toolUseResult"))
-                text, typed = typed_in_refusal(record, text, len(content) == 1)
+                text, typed = typed_in_refusal(record, text, len(content) == 1, upload)
                 yield RESULT, text, None
                 if not typed and as_text(block.get("tool_use_id")) in asked:
                     typed = chosen_answers(record)
@@ -1531,8 +1552,11 @@ def claude_attachment(record):
     if data.get("type") == "queued_command":
         human = (data.get("commandMode", "prompt") == "prompt" and not data.get("isMeta")
                  and part(data, "origin").get("kind", "human") == "human")
-        texts = texts_of(data.get("prompt"))
-        return joined([(USER if human else SYSTEM, t) for t in texts], data.get("timestamp") or record.get("timestamp"))
+        parts = []
+        for text in texts_of(data.get("prompt")):
+            context, rest = ide_context(text)
+            parts += [(heading, t) for heading, t in ((SYSTEM, context), (USER if human else SYSTEM, rest)) if t.strip()]
+        return joined(parts, data.get("timestamp") or record.get("timestamp"))
     rendered = record.get("rendered")
     texts = [r.get("content") for r in rendered if isinstance(r, dict)] if isinstance(rendered, list) else []
     return joined([(SYSTEM, t) for t in texts if isinstance(t, str)], None)
@@ -1556,12 +1580,12 @@ def claude_sections(source, info, unread, place=None):
             if record.get("subtype") in ("local_command", "informational", "compact_boundary", "away_summary"):
                 yield from joined([(SYSTEM, t) for t in texts_of(record.get("content"))], None)
         else:
-            yield from claude_message(record, asked)
+            yield from claude_message(record, asked, info.get("upload"))
 
 
 CODEX_TAGS = ("environment_context", "skill", "user_shell_command", "subagent_notification", "turn_aborted",
               "codex_internal_context", "goal_context", "recommended_plugins", "agent_message_board_notification",
-              "hook_prompt", "user_instructions", r"external_[\w-]+")
+              "hook_prompt", "user_instructions", "user_action", r"external_[\w-]+")
 CODEX_INJECTED = re.compile(r"<(%s)(?:\s[^>]*)?>" % "|".join(CODEX_TAGS), re.I)
 CODEX_SUMMARY = "Another language model started to solve this problem and produced a summary"
 CODEX_WARNINGS = ("Warning: The maximum number of unified exec processes you can keep open is",
@@ -1584,6 +1608,22 @@ def codex_injected(text):
     return bool(tag) and tail.endswith("</%s>" % tag.group(1).lower())
 
 
+CODEX_IDE_START = "# Context from my IDE setup:"
+CODEX_IDE_REQUEST = re.compile(r"^## My request for Codex:", re.M)
+
+
+def codex_user_parts(text):
+    """User words and injected text of one text of the user. The Codex IDE extension puts the open file, the selected lines
+    and the open tabs in front of the words, in the same text. The words follow the line "## My request for Codex:". The last
+    such line counts, as a selected file can hold one; without one, all of the text is the IDE's."""
+    if not text.lstrip().startswith(CODEX_IDE_START):
+        return [(USER, text)]
+    found = list(CODEX_IDE_REQUEST.finditer(text))
+    if not found:
+        return [(SYSTEM, text.strip())]
+    return [(SYSTEM, text[:found[-1].start()].strip()), (USER, text[found[-1].end():].strip())]
+
+
 def codex_message(payload, when):
     role, content = payload.get("role"), payload.get("content")
     if role not in ("user", "assistant", "developer", "system") or not isinstance(content, list):
@@ -1604,7 +1644,7 @@ def codex_message(payload, when):
                 heading = USER if kind.startswith("user.") else SYSTEM
             else:
                 heading = SYSTEM if codex_injected(text) else USER
-            parts.append((heading, text))
+            parts += codex_user_parts(text) if heading == USER else [(heading, text)]
     yield from joined(parts, when)
 
 
@@ -1697,8 +1737,13 @@ def codex_sections(source, info, unread, place=None):
         else:
             yield from codex_mcp_event(payload, calls)
             if info["events_only"]:
-                yield from joined([(SYSTEM if h == USER and codex_injected(t) else h, t)
-                                   for h, t in event_words(payload)], when)
+                parts = []
+                for heading, text in event_words(payload):
+                    if heading == USER:
+                        parts += [(SYSTEM, text)] if codex_injected(text) else codex_user_parts(text)
+                    else:
+                        parts.append((heading, text))
+                yield from joined(parts, when)
 
 
 # --- Writing -------------------------------------------------------------------------------------
@@ -1742,8 +1787,9 @@ def new_counts():
     return {"masked": 0, "cut": 0, "characters": 0, "user": 0, "assistant": 0, "left_out": 0}
 
 
-def readable(sections, masker, full, until, counts):
+def readable(sections, masker, full, until, counts, escape=False):
     """The heading and the masked text of each section. Counts what it cuts, masks and leaves out.
+    With escape, for an upload, a line of the text that begins with # gets a \\ in front: see FORMAT_LINE.
 
     Masking takes most of the time. After the moment until, tool texts and system texts are left out but for
     their marker, so that a very large session still gets a file with all words of the user and the assistant.
@@ -1770,6 +1816,8 @@ def readable(sections, masker, full, until, counts):
                     counts["cut"] += 1
                     texts[number] += " [cut: %s more characters]" % format(cut, ",")
         text = "\n".join(texts)
+        if escape:  # after the masking and the cuts, so that no line that they leave can pass for a heading
+            text = BODY_HASH.sub(r"\\#", text)
         if heading == USER:
             counts["user"] += 1
             when = detail if isinstance(detail, str) and TIME.fullmatch(detail) else ""
@@ -1842,6 +1890,12 @@ def notes_on(info, counts, unread):
 UPLOAD_ADDRESS = "https://javis.is"
 PARTS_PATH, FINISH_PATH = "/api/tasks/conversation/parts", "/api/tasks/conversation/finish"
 PART_LIMIT = 250000  # characters in one part
+# Upload format 2. Every part starts with this line, and in the text of a section a line that begins with # gets a \ in front:
+# the only lines that begin with "## " or "### " are then the headings of this script, and Javis can trust them. A line begins
+# at the start of a text and after \n only (re.M), never after \r, U+2028, U+0085 or a form feed; Javis reads it the same way.
+FORMAT_LINE = "<!-- javis-conversation format 2 -->\n"
+PART_ROOM = PART_LIMIT - len(FORMAT_LINE)  # characters of the conversation in one part
+BODY_HASH = re.compile(r"^#", re.M)
 TICKET = re.compile(r"[!-~]{8,200}")
 TOOL_TEXT_PERCENT = 60  # of the time limit: after that, tool texts are left out
 REQUEST_SECONDS = 20
@@ -2033,20 +2087,25 @@ def only_new(sections, place, masker, counts):
 
 def pieces_of(text):
     """A text that is longer than a part, in pieces and with nothing lost. Never inside a replacement mark, and after a
-    line break when there is one near. The last piece is never a line break alone."""
-    at = 0
-    while len(text) - at > PART_LIMIT:
-        end = at + PART_LIMIT - 1
+    line break when there is one near. The last piece is never a line break alone.
+
+    A piece after the first that would begin with # gets a \\ in front, so that it cannot pass for a heading. Only a cut in
+    the middle of a line can give one: at the start of a line the text has its \\ already."""
+    at, lead = 0, ""
+    while len(lead) + len(text) - at > PART_ROOM:
+        end = at + PART_ROOM - 1 - len(lead)
         line = text.rfind("\n", end - 2000, end) + 1
         mark = -1 if line else text.find(MARK, end - len(MARK) + 1, end + len(MARK) - 1)
         end = line or (mark if mark != -1 else end)
-        yield text[at:end]
+        yield lead + text[at:end]
         at = end
-    yield text[at:]
+        lead = "\\" if text.startswith("#", end) else ""
+    yield lead + text[at:]
 
 
 def split_parts(found, last):
     """[(text, through)] for found: [(the id of the record before, the texts of one record)]. last: the id of the last record (see Place).
+    Each text starts with FORMAT_LINE, which counts in its size.
 
     through is the id of the last record of which all text is in this part or in the ones before it, and the next save goes on
     after it. A record is only divided when it alone is longer than a part. Then the parts that end inside it name the record before
@@ -2058,15 +2117,15 @@ def split_parts(found, last):
 
     def close(through):
         nonlocal texts, size
-        parts.append(("".join(texts), through or FILE_START))
+        parts.append((FORMAT_LINE + "".join(texts), through or FILE_START))
         texts, size = [], 0
 
     for before, sections in found:
-        if size and size + sum(len(s) for s in sections) > PART_LIMIT:
+        if size and size + sum(len(s) for s in sections) > PART_ROOM:
             close(before)
         for section in sections:
             for piece in pieces_of(section):
-                if size and size + len(piece) > PART_LIMIT:
+                if size and size + len(piece) > PART_ROOM:
                     close(before)
                 texts.append(piece)
                 size += len(piece)
@@ -2082,9 +2141,10 @@ def new_parts(saved, last, masker, until, counts):
     seq, through = last
     place, found, unread = Place(through), [], []
     counts.update(new_counts(), earlier=0)
-    sections = only_new(reader(saved.info)(saved.source, saved.info, unread, place), place, masker, counts)
+    sections = reader(saved.info)(saved.source, dict(saved.info, upload=True), unread, place)
+    sections = only_new(sections, place, masker, counts)
     number = None
-    for section in readable(sections, masker, tools_full(), until, counts):
+    for section in readable(sections, masker, tools_full(), until, counts, escape=True):
         if number != place.id:
             number = place.id
             found.append((place.before, []))
